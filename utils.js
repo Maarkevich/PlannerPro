@@ -1,11 +1,9 @@
 /* ============================================================
-   Planner Pro — Утилиты  (v1.0.1)
-   UUID, даты, жесты, анимации, тема, sanitize, haptics
+   Planner Pro — Утилиты (v2.0.0)
+   UUID, даты, жесты (с cleanup), анимации, темы, sanitize.
 ============================================================ */
 (function () {
   'use strict';
-
-  /* ---------- UUID ---------- */
 
   function uuid() {
     if (crypto.randomUUID) return crypto.randomUUID();
@@ -16,8 +14,6 @@
     });
   }
 
-  /* ---------- Debounce / throttle ---------- */
-
   function debounce(fn, ms = 300) {
     let t;
     return function (...args) {
@@ -27,7 +23,8 @@
   }
 
   function throttle(fn, ms = 100) {
-    let last = 0, timer;
+    let last = 0;
+    let timer;
     return function (...args) {
       const now = Date.now();
       if (now - last >= ms) {
@@ -35,7 +32,10 @@
         fn.apply(this, args);
       } else {
         clearTimeout(timer);
-        timer = setTimeout(() => { last = Date.now(); fn.apply(this, args); }, ms - (now - last));
+        timer = setTimeout(() => {
+          last = Date.now();
+          fn.apply(this, args);
+        }, ms - (now - last));
       }
     };
   }
@@ -43,6 +43,10 @@
   /* ---------- Dates ---------- */
 
   const WEEKDAYS_SHORT = ['Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс'];
+  const WEEKDAYS_FULL = [
+    'Воскресенье', 'Понедельник', 'Вторник', 'Среда',
+    'Четверг', 'Пятница', 'Суббота'
+  ];
   const MONTHS_NOM = [
     'Январь', 'Февраль', 'Март', 'Апрель', 'Май', 'Июнь',
     'Июль', 'Август', 'Сентябрь', 'Октябрь', 'Ноябрь', 'Декабрь'
@@ -50,6 +54,10 @@
   const MONTHS_GEN = [
     'января', 'февраля', 'марта', 'апреля', 'мая', 'июня',
     'июля', 'августа', 'сентября', 'октября', 'ноября', 'декабря'
+  ];
+  const MONTHS_SHORT = [
+    'янв', 'фев', 'мар', 'апр', 'май', 'июн',
+    'июл', 'авг', 'сен', 'окт', 'ноя', 'дек'
   ];
 
   function toISODate(date) {
@@ -77,8 +85,7 @@
   }
 
   function addMonths(date, n) {
-    const d = new Date(date.getFullYear(), date.getMonth() + n, 1);
-    return d;
+    return new Date(date.getFullYear(), date.getMonth() + n, 1);
   }
 
   function isSameDay(a, b) {
@@ -89,19 +96,39 @@
     return isSameDay(date, new Date());
   }
 
-  function isPast(date) {
-    const today = todayISO();
-    return !!date && date < today;
+  function isPast(iso) {
+    return !!iso && iso < todayISO();
   }
 
   function formatFullDate(date) {
     const d = new Date(date);
-    return `${d.getDate()} ${MONTHS_GEN[d.getMonth()]} ${d.getFullYear()}`;
+    return `${WEEKDAYS_FULL[d.getDay()]}, ${d.getDate()} ${MONTHS_GEN[d.getMonth()]}`;
   }
 
   function formatShortDate(date) {
     const d = new Date(date);
-    return `${d.getDate()} ${MONTHS_GEN[d.getMonth()].slice(0, 3)}`;
+    return `${d.getDate()} ${MONTHS_SHORT[d.getMonth()]}`;
+  }
+
+  function formatRelativeDate(iso) {
+    if (!iso) return '';
+    const today = todayISO();
+    if (iso === today) return 'Сегодня';
+    if (iso === toISODate(addDays(new Date(), 1))) return 'Завтра';
+    if (iso === toISODate(addDays(new Date(), -1))) return 'Вчера';
+    const d = fromISODate(iso);
+    const diffDays = Math.round((d - fromISODate(today)) / 86400000);
+    if (diffDays > 1 && diffDays < 7) {
+      return `${WEEKDAYS_FULL[d.getDay()]}, ${d.getDate()} ${MONTHS_SHORT[d.getMonth()]}`;
+    }
+    return `${d.getDate()} ${MONTHS_SHORT[d.getMonth()]}${d.getFullYear() !== new Date().getFullYear() ? ' ' + d.getFullYear() : ''}`;
+  }
+
+  function formatDateTimeStamp(ts) {
+    const d = new Date(ts);
+    const h = String(d.getHours()).padStart(2, '0');
+    const m = String(d.getMinutes()).padStart(2, '0');
+    return `${formatShortDate(d)} в ${h}:${m}`;
   }
 
   function formatTime(hhmm) {
@@ -116,10 +143,9 @@
     return 'Добрый вечер';
   }
 
-  // Матрица календаря месяца (6 недель × 7 дней), неделя с Пн
   function monthMatrix(year, month) {
     const first = new Date(year, month, 1);
-    let startOffset = (first.getDay() + 6) % 7; // Пн=0
+    const startOffset = (first.getDay() + 6) % 7; // Пн = 0
     const cells = [];
     const start = addDays(first, -startOffset);
     for (let i = 0; i < 42; i++) {
@@ -134,18 +160,31 @@
     return cells;
   }
 
-  /* ---------- Sanitize (лёгкая замена DOMPurify для офлайна) ---------- */
+  function weekMatrix(iso) {
+    const d = iso ? fromISODate(iso) : new Date();
+    const offset = (d.getDay() + 6) % 7; // Пн = 0
+    const monday = addDays(d, -offset);
+    const days = [];
+    for (let i = 0; i < 7; i++) {
+      const cur = addDays(monday, i);
+      days.push({
+        date: cur,
+        iso: toISODate(cur),
+        weekday: WEEKDAYS_SHORT[i],
+        isToday: isToday(cur)
+      });
+    }
+    return days;
+  }
+
+  /* ---------- Sanitize & HTML helpers ---------- */
 
   const ALLOWED_TAGS = new Set([
     'P', 'BR', 'B', 'STRONG', 'I', 'EM', 'U', 'S', 'DEL', 'H1', 'H2', 'H3', 'H4',
     'UL', 'OL', 'LI', 'BLOCKQUOTE', 'PRE', 'CODE', 'HR', 'A', 'DIV', 'SPAN'
   ]);
-  const ALLOWED_ATTRS = new Set(['href', 'class', 'data-checked']);
+  const ALLOWED_ATTRS = new Set(['href', 'class', 'data-checked', 'rel', 'target']);
 
-  /**
-   * Санитизирует HTML-строку, удаляя опасные теги и атрибуты.
-   * ВАЖНО: вызывать и при загрузке контента в редактор, и при сохранении.
-   */
   function sanitizeHTML(html) {
     const template = document.createElement('template');
     template.innerHTML = String(html || '');
@@ -156,7 +195,6 @@
       [...node.childNodes].forEach((child) => {
         if (child.nodeType === Node.ELEMENT_NODE) {
           if (!ALLOWED_TAGS.has(child.tagName)) {
-            // Заменяем запрещённый тег на span/текст
             if (['SCRIPT', 'STYLE', 'IFRAME', 'OBJECT', 'EMBED', 'FORM', 'BUTTON', 'INPUT', 'SVG', 'IMG'].includes(child.tagName)) {
               child.remove();
               return;
@@ -170,12 +208,14 @@
           [...child.attributes].forEach((attr) => {
             const name = attr.name.toLowerCase();
             const val = attr.value.trim().toLowerCase();
-            if (!ALLOWED_ATTRS.has(name)) { child.removeAttribute(attr.name); return; }
+            if (!ALLOWED_ATTRS.has(name)) {
+              child.removeAttribute(attr.name);
+              return;
+            }
             if (name === 'href' && (val.startsWith('javascript:') || val.startsWith('data:') || val.startsWith('vbscript:'))) {
               child.removeAttribute(attr.name);
             }
           });
-          // Для ссылок с target="_blank" добавляем rel="noopener"
           if (child.tagName === 'A' && child.getAttribute('target') === '_blank') {
             child.setAttribute('rel', 'noopener noreferrer');
           }
@@ -185,6 +225,12 @@
         }
       });
     }
+  }
+
+  function stripHTML(html) {
+    const div = document.createElement('div');
+    div.innerHTML = sanitizeHTML(html || '');
+    return (div.textContent || div.innerText || '').replace(/\s+/g, ' ').trim();
   }
 
   function escapeHTML(str) {
@@ -201,10 +247,10 @@
     const metaLight = document.querySelector('meta[name="theme-color"][media*="light"]');
     const metaDark = document.querySelector('meta[name="theme-color"][media*="dark"]');
     const colors = {
-      ocean: ['#667eea', '#1a1a2e'],
-      sunset: ['#fa709a', '#2d1b1b'],
-      forest: ['#11998e', '#0d1f0d'],
-      neon: ['#b721ff', '#1a0a1a']
+      ocean: ['#667eea', '#141625'],
+      sunset: ['#fa709a', '#261717'],
+      forest: ['#11998e', '#0d1f14'],
+      neon: ['#b721ff', '#170d1f']
     };
     const [light, dark] = colors[theme] || colors.ocean;
     if (metaLight) metaLight.content = light;
@@ -223,11 +269,14 @@
 
   /* ---------- Gestures ---------- */
 
-  // Свайп по элементу: влево → onDelete, вправо → onComplete
-  function attachSwipe(el, { onComplete, onDelete, threshold = 80 }) {
-    let startX = 0, startY = 0, dx = 0, tracking = false;
+  function attachSwipe(el, { onComplete, onDelete, threshold = 88 }) {
+    let startX = 0;
+    let startY = 0;
+    let dx = 0;
+    let tracking = false;
 
     el.addEventListener('touchstart', (e) => {
+      if (e.target.closest('button')) return;
       startX = e.touches[0].clientX;
       startY = e.touches[0].clientY;
       dx = 0;
@@ -238,10 +287,13 @@
       if (!tracking) return;
       const mx = e.touches[0].clientX - startX;
       const my = e.touches[0].clientY - startY;
-      if (Math.abs(my) > Math.abs(mx)) { tracking = false; el.style.transform = ''; return; }
+      if (Math.abs(my) > Math.abs(mx)) {
+        tracking = false;
+        el.style.transform = '';
+        return;
+      }
       dx = mx;
-      // Сопротивление за порогом
-      const limited = Math.sign(dx) * Math.min(Math.abs(dx), threshold + 40);
+      const limited = Math.sign(dx) * Math.min(Math.abs(dx), threshold + 32);
       el.style.transition = 'none';
       el.style.transform = `translateX(${limited}px)`;
     }, { passive: true });
@@ -251,108 +303,110 @@
       tracking = false;
       el.style.transition = '';
       el.style.transform = '';
-      if (dx > threshold && onComplete) { haptic(15); onComplete(); }
-      else if (dx < -threshold && onDelete) { haptic([10, 30, 10]); onDelete(); }
+      if (dx > threshold && onComplete) {
+        haptic(15);
+        onComplete();
+      } else if (dx < -threshold && onDelete) {
+        haptic([10, 25, 10]);
+        onDelete();
+      }
       dx = 0;
     }, { passive: true });
   }
 
-  // Long press → onLongPress
   function attachLongPress(el, onLongPress, ms = 500) {
-    let timer = null, moved = false;
+    let timer = null;
+    let moved = false;
 
     el.addEventListener('touchstart', (e) => {
+      if (e.target.closest('button')) return;
       moved = false;
       timer = setTimeout(() => {
-        if (!moved) { haptic(20); onLongPress(e); }
+        if (!moved) {
+          haptic(20);
+          onLongPress(e);
+        }
       }, ms);
     }, { passive: true });
 
-    ['touchmove', 'touchend', 'touchcancel'].forEach((ev) =>
-      el.addEventListener(ev, () => { clearTimeout(timer); }, { passive: true })
-    );
+    ['touchmove', 'touchend', 'touchcancel'].forEach((ev) => {
+      el.addEventListener(ev, () => { clearTimeout(timer); }, { passive: true });
+    });
     el.addEventListener('touchmove', () => { moved = true; }, { passive: true });
   }
 
-  /**
-   * Pull-to-refresh на контейнере.
-   * ВАЖНО: проверяем скролл окна, а не контейнера,
-   * так как страница скроллится на body.
-   */
   function attachPullToRefresh(container, onRefresh) {
-    let startY = 0, pulling = false;
+    let startY = 0;
+    let pulling = false;
     const indicator = container.querySelector('.ptr-indicator');
 
-    container.addEventListener('touchstart', (e) => {
+    const onStart = (e) => {
       if (window.scrollY <= 0) {
         startY = e.touches[0].clientY;
         pulling = true;
       }
-    }, { passive: true });
+    };
 
-    container.addEventListener('touchmove', (e) => {
+    const onMove = (e) => {
       if (!pulling) return;
       const dy = e.touches[0].clientY - startY;
       if (dy > 0 && window.scrollY <= 0 && indicator) {
-        indicator.classList.toggle('visible', dy > 60);
+        indicator.classList.toggle('visible', dy > 64);
       }
-    }, { passive: true });
+    };
 
-    container.addEventListener('touchend', async (e) => {
+    const onEnd = async (e) => {
       if (!pulling) return;
       pulling = false;
       const dy = e.changedTouches[0].clientY - startY;
-      if (dy > 60 && indicator) {
+      if (dy > 64 && indicator) {
         indicator.classList.add('visible');
         await onRefresh?.();
-        setTimeout(() => indicator.classList.remove('visible'), 400);
+        setTimeout(() => indicator.classList.remove('visible'), 350);
+      } else if (indicator) {
+        indicator.classList.remove('visible');
       }
-    }, { passive: true });
-  }
+    };
 
-  /* ---------- Ripple effect ---------- */
+    container.addEventListener('touchstart', onStart, { passive: true });
+    container.addEventListener('touchmove', onMove, { passive: true });
+    container.addEventListener('touchend', onEnd, { passive: true });
 
-  function attachRipple(el) {
-    el.addEventListener('pointerdown', (e) => {
-      const rect = el.getBoundingClientRect();
-      const size = Math.max(rect.width, rect.height);
-      const ripple = document.createElement('span');
-      ripple.className = 'ripple';
-      ripple.style.width = ripple.style.height = `${size}px`;
-      ripple.style.left = `${e.clientX - rect.left - size / 2}px`;
-      ripple.style.top = `${e.clientY - rect.top - size / 2}px`;
-      el.appendChild(ripple);
-      setTimeout(() => ripple.remove(), 550);
-    });
+    return () => {
+      container.removeEventListener('touchstart', onStart);
+      container.removeEventListener('touchmove', onMove);
+      container.removeEventListener('touchend', onEnd);
+    };
   }
 
   /* ---------- Confetti ---------- */
 
-  function confetti(count = 60) {
+  function confetti(count = 48) {
     if (matchMedia('(prefers-reduced-motion: reduce)').matches) return;
-    const colors = ['#667eea', '#764ba2', '#4facfe', '#fa709a', '#fee140', '#38ef7d', '#21d4fd'];
+    const colors = ['#667eea', '#764ba2', '#4facfe', '#fa709a', '#f59e0b', '#10b981', '#21d4fd'];
     for (let i = 0; i < count; i++) {
       const piece = document.createElement('div');
       piece.className = 'confetti-piece';
       piece.style.left = `${Math.random() * 100}vw`;
       piece.style.background = colors[(Math.random() * colors.length) | 0];
-      piece.style.animationDuration = `${1.5 + Math.random()}s`;
-      piece.style.animationDelay = `${Math.random() * .3}s`;
+      piece.style.animationDuration = `${1.4 + Math.random() * 0.9}s`;
+      piece.style.animationDelay = `${Math.random() * 0.25}s`;
       piece.style.transform = `rotate(${Math.random() * 360}deg)`;
       document.body.appendChild(piece);
-      setTimeout(() => piece.remove(), 3000);
+      setTimeout(() => piece.remove(), 2800);
     }
   }
 
-  /* ---------- Number count-up animation ---------- */
+  /* ---------- Number animation (preserves suffix like '%') ---------- */
 
-  function animateNumber(el, target, duration = 800) {
+  function animateNumber(el, target, duration = 650, suffix = '') {
+    if (!el) return;
     const start = performance.now();
     const from = parseInt(el.textContent, 10) || 0;
     function frame(now) {
       const p = Math.min((now - start) / duration, 1);
-      const eased = 1 - Math.pow(1 - p, 3); // ease-out cubic
-      el.textContent = Math.round(from + (target - from) * eased);
+      const eased = 1 - Math.pow(1 - p, 3);
+      el.textContent = `${Math.round(from + (target - from) * eased)}${suffix}`;
       if (p < 1) requestAnimationFrame(frame);
     }
     requestAnimationFrame(frame);
@@ -360,7 +414,7 @@
 
   /* ---------- Misc helpers ---------- */
 
-  function plural(n, forms) { // forms: [one, few, many]
+  function plural(n, forms) {
     const abs = Math.abs(n) % 100;
     const n1 = abs % 10;
     if (abs > 10 && abs < 20) return forms[2];
@@ -379,17 +433,16 @@
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
-  /* ---------- Public API ---------- */
-
   window.PlannerUtils = {
     uuid, debounce, throttle,
-    WEEKDAYS_SHORT, MONTHS_NOM, MONTHS_GEN,
+    WEEKDAYS_SHORT, WEEKDAYS_FULL, MONTHS_NOM, MONTHS_GEN, MONTHS_SHORT,
     toISODate, fromISODate, todayISO, addDays, addMonths,
     isSameDay, isToday, isPast,
-    formatFullDate, formatShortDate, formatTime, greeting, monthMatrix,
-    sanitizeHTML, escapeHTML,
+    formatFullDate, formatShortDate, formatRelativeDate, formatDateTimeStamp, formatTime,
+    greeting, monthMatrix, weekMatrix,
+    sanitizeHTML, stripHTML, escapeHTML,
     applyTheme, haptic,
-    attachSwipe, attachLongPress, attachPullToRefresh, attachRipple,
+    attachSwipe, attachLongPress, attachPullToRefresh,
     confetti, animateNumber, plural, downloadFile
   };
 })();

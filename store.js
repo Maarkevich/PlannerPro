@@ -1,50 +1,52 @@
 /* ============================================================
-   Planner Pro — Global state management  (v1.0.1)
-   Кастомный store на Proxy + подписки (без зависимостей)
-   ------------------------------------------------------------
-   ВАЖНО: Proxy перехватывает только присвоения верхнего уровня
-   (state.tasks = ...). Мутации вложенных объектов
-   (state.taskFilter.search = ...) НЕ триггерят подписки —
-   вьюхи после таких изменений должны вызывать ререндер вручную.
+   Planner Pro — Global state store (v2.0.0)
+   Proxy + pub/sub без зависимостей.
 ============================================================ */
 (function () {
   'use strict';
 
-  const listeners = new Map(); // key → Set<fn>
+  const listeners = new Map();
 
   const rawState = {
-    // Navigation
     route: { view: 'dashboard', params: {} },
 
-    // Data
     tasks: [],
     notes: [],
     projects: [],
     tags: [],
 
-    // UI
     loading: true,
-    selectedDate: null,          // ISO string для calendar/day вьюх
+    selectedDate: null,
+    calendarMode: 'month', // month | week
+
     taskFilter: {
-      tab: 'today',              // inbox | today | upcoming | someday
+      tab: 'today',        // inbox | today | upcoming | all | completed
       projectId: null,
       priority: null,
       tag: null,
-      search: ''
+      search: '',
+      sort: 'date'         // date | priority | created
     },
-    notesView: { search: '', mode: 'grid' },
-    statsPeriod: 'week',         // today | week | month | quarter | year | all
-    bulkSelection: new Set(),    // ids для массовых операций
+
+    notesView: {
+      search: '',
+      filter: 'all',       // all | pinned | favorites | checklists
+      projectId: null,
+      mode: 'grid'         // grid | list
+    },
+
+    statsPeriod: 'week',   // today | week | month | all
+    bulkSelection: new Set(),
     bulkMode: false,
 
-    // Settings
     settings: {
-      theme: 'ocean',            // ocean | sunset | forest | neon
-      mode: 'light',             // light | dark
-      language: 'ru'
+      theme: 'ocean',
+      mode: 'light',
+      language: 'ru',
+      startView: 'dashboard',
+      compact: false
     },
 
-    // PWA
     installPromptEvent: null,
     isUpdateAvailable: false,
     online: navigator.onLine
@@ -56,7 +58,6 @@
       target[prop] = value;
       if (oldValue !== value) {
         emit(prop, value, oldValue);
-        // Глобальное событие изменения любых данных
         if (['tasks', 'notes', 'projects', 'tags'].includes(prop)) {
           emit('data', prop);
         }
@@ -71,7 +72,7 @@
       if (!listeners.has(k)) listeners.set(k, new Set());
       listeners.get(k).add(fn);
     });
-    return () => off(keys, fn); // unsubscribe
+    return () => off(keys, fn);
   }
 
   function off(keys, fn) {
@@ -83,27 +84,26 @@
 
   function emit(key, ...args) {
     const set = listeners.get(key);
-    if (set) set.forEach((fn) => {
-      try { fn(...args); } catch (err) { console.error('[store]', err); }
-    });
+    if (set) {
+      set.forEach((fn) => {
+        try {
+          fn(...args);
+        } catch (err) {
+          console.error('[store]', err);
+        }
+      });
+    }
   }
-
-  /* ---------- Actions ---------- */
 
   function navigate(view, params = {}) {
     location.hash = buildHash(view, params);
   }
 
-  /**
-   * Строит hash-роут вида #/view?key=val&key2=val2.
-   * Значения кодируются через encodeURIComponent.
-   */
   function buildHash(view, params = {}) {
     let hash = `#/${view}`;
     const entries = Object.entries(params).filter(([, v]) => v != null && v !== '');
     if (entries.length) {
-      hash += '?' + entries.map(([k, v]) =>
-        `${encodeURIComponent(k)}=${encodeURIComponent(v)}`).join('&');
+      hash += '?' + entries.map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`).join('&');
     }
     return hash;
   }
@@ -121,6 +121,7 @@
     state.bulkMode = force !== undefined ? force : !state.bulkMode;
     if (!state.bulkMode) state.bulkSelection.clear();
     emit('bulkMode', state.bulkMode);
+    emit('bulkSelection');
   }
 
   function toggleBulkItem(id) {
@@ -129,12 +130,8 @@
     emit('bulkSelection');
   }
 
-  /* ---------- Online/offline ---------- */
-
   window.addEventListener('online', () => { state.online = true; });
   window.addEventListener('offline', () => { state.online = false; });
-
-  /* ---------- Public API ---------- */
 
   window.PlannerStore = {
     state,

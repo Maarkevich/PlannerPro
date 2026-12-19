@@ -1,10 +1,11 @@
 /* ============================================================
-   Planner Pro — Точка входа приложения  (v1.0.1)
-   Инициализация, layout, навигация, FAB, PWA, keyboard shortcuts
-   ------------------------------------------------------------
-   ВАЖНО: не перезаписываем document.body.innerHTML, а наполняем
-   существующие контейнеры из index.html (#side-nav, #main-content,
-   #bottom-nav). Это устраняет конфликт между двумя архитектурами.
+   Planner Pro — Точка входа приложения (v2.0.0)
+   Исправлены:
+   • Повторное нажатие на «+» (FAB) закрывает меню (один backdrop)
+   • Левая кнопка меню открывает рабочую шторку #side-nav
+   • Выровненная нижняя навигация (.nav-item) с активным пунктом
+   • Динамический список проектов и счётчик корзины в сайдбаре
+   • Полная поддержка офлайн-индикатора, bulk-режима и авто-бэкапа
 ============================================================ */
 (function () {
   'use strict';
@@ -15,84 +16,278 @@
   const S = window.PlannerServices;
   const Store = window.PlannerStore;
   const Toast = window.PlannerToast;
+  const esc = U.escapeHTML;
 
-  const APP_VERSION = '1.0.1';
-  window.APP_VERSION = APP_VERSION;
-  window.APP_BASE = '/PlannerPro/';
+  let activeFabMenu = null;
+  let drawerBackdrop = null;
+  let drawerOpen = false;
+
+  /* ==================== Overlays: FAB & Drawer ==================== */
+
+  function closeFabMenu() {
+    if (!activeFabMenu) return;
+    const ref = activeFabMenu;
+    activeFabMenu = null;
+    ref.close();
+  }
+
+  function closeDrawer() {
+    const sidebar = document.getElementById('side-nav');
+    if (sidebar) sidebar.classList.remove('open');
+    if (drawerBackdrop) {
+      const bd = drawerBackdrop;
+      drawerBackdrop = null;
+      bd.classList.remove('visible');
+      setTimeout(() => bd.remove(), 260);
+    }
+    drawerOpen = false;
+    const menuBtn = document.querySelector('.menu-btn');
+    if (menuBtn) menuBtn.setAttribute('aria-expanded', 'false');
+  }
+
+  function closeOverlays() {
+    closeFabMenu();
+    closeDrawer();
+  }
+
+  function toggleDrawer() {
+    if (drawerOpen) {
+      closeDrawer();
+      return;
+    }
+    closeFabMenu();
+    const sidebar = document.getElementById('side-nav');
+    if (!sidebar) return;
+
+    drawerOpen = true;
+    const bd = document.createElement('div');
+    bd.className = 'drawer-backdrop';
+    bd.addEventListener('click', closeDrawer);
+    document.body.appendChild(bd);
+    drawerBackdrop = bd;
+
+    const menuBtn = document.querySelector('.menu-btn');
+    if (menuBtn) menuBtn.setAttribute('aria-expanded', 'true');
+
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      bd.classList.add('visible');
+      sidebar.classList.add('open');
+    }));
+  }
+
+  function toggleFabMenu() {
+    const fab = document.getElementById('fab');
+    if (activeFabMenu) {
+      closeFabMenu();
+      return;
+    }
+    closeDrawer();
+    U.haptic(10);
+
+    const actions = [
+      {
+        icon: 'check-square',
+        label: 'Новая задача',
+        onClick: () => window.PlannerViews.openTaskModal(null, { dueDate: U.todayISO() })
+      },
+      {
+        icon: 'note',
+        label: 'Заметка',
+        onClick: () => window.PlannerViews.openNoteEditor()
+      },
+      {
+        icon: 'listChecks',
+        label: 'Чек-лист',
+        onClick: () => window.PlannerViews.openNoteEditor(null, { checklistMode: true })
+      },
+      {
+        icon: 'folderPlus',
+        label: 'Новый проект',
+        onClick: () => window.PlannerViews.openProjectModal()
+      }
+    ];
+
+    const root = document.getElementById('modal-root');
+    if (!root) return;
+
+    const backdrop = document.createElement('div');
+    backdrop.className = 'fab-backdrop';
+
+    const menu = document.createElement('div');
+    menu.id = 'fab-menu';
+    menu.className = 'fab-menu';
+    menu.setAttribute('role', 'menu');
+
+    let closed = false;
+    function close() {
+      if (closed) return;
+      closed = true;
+      if (activeFabMenu?.el === backdrop) activeFabMenu = null;
+      if (fab) {
+        fab.classList.remove('opened');
+        fab.setAttribute('aria-expanded', 'false');
+        fab.setAttribute('aria-label', 'Создать запись');
+      }
+      backdrop.classList.remove('visible');
+      menu.classList.remove('visible');
+      setTimeout(() => {
+        backdrop.remove();
+        menu.remove();
+      }, 220);
+    }
+
+    actions.forEach(({ icon, label, onClick }) => {
+      const item = document.createElement('button');
+      item.type = 'button';
+      item.className = 'fab-menu-item';
+      item.setAttribute('role', 'menuitem');
+      item.innerHTML = `<span class="fab-item-label">${esc(label)}</span><span class="fab-item-icon">${I.get(icon, 20)}</span>`;
+      item.addEventListener('click', (e) => {
+        e.stopPropagation();
+        close();
+        onClick();
+      });
+      menu.appendChild(item);
+    });
+
+    backdrop.addEventListener('click', close);
+    root.appendChild(backdrop);
+    root.appendChild(menu);
+
+    activeFabMenu = { el: backdrop, close };
+    if (fab) {
+      fab.classList.add('opened');
+      fab.setAttribute('aria-expanded', 'true');
+      fab.setAttribute('aria-label', 'Закрыть меню создания');
+    }
+
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      backdrop.classList.add('visible');
+      menu.classList.add('visible');
+    }));
+  }
 
   /* ==================== Layout ==================== */
 
-  /**
-   * Наполняет существующие контейнеры из index.html.
-   * НЕ перезаписывает body.innerHTML — сплэш и все элементы сохраняются.
-   */
+  function renderSideNavProjects() {
+    const host = document.getElementById('side-nav-projects');
+    if (!host) return;
+    const projects = Store.state.projects;
+    if (!projects.length) {
+      host.innerHTML = `<div class="side-nav-empty">Нет проектов</div>`;
+      return;
+    }
+    host.innerHTML = projects.map((p) => {
+      const count = Store.state.tasks.filter((t) => t.projectId === p.id && t.status === 'active').length;
+      return `
+        <button type="button" class="side-project-item" data-side-project="${esc(p.id)}">
+          <span class="project-dot" style="background:${esc(p.color)}"></span>
+          <span class="side-project-name">${esc(p.name)}</span>
+          ${count ? `<span class="side-count">${count}</span>` : ''}
+        </button>`;
+    }).join('');
+
+    host.querySelectorAll('[data-side-project]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const id = btn.dataset.sideProject;
+        Store.state.taskFilter.tab = 'all';
+        Store.state.taskFilter.projectId = id;
+        closeDrawer();
+        Store.navigate('tasks', { project: id, tab: 'all' });
+      });
+    });
+  }
+
+  function updateSideNavBadges() {
+    const trashCount = Store.state.tasks.filter((t) => t.status === 'deleted').length +
+      Store.state.notes.filter((n) => n.status === 'deleted').length;
+    const trashBadge = document.getElementById('side-trash-badge');
+    if (trashBadge) {
+      trashBadge.textContent = trashCount > 0 ? String(trashCount) : '';
+      trashBadge.hidden = trashCount === 0;
+    }
+    const todayBadge = document.getElementById('side-today-badge');
+    if (todayBadge) {
+      const todayCount = S.TaskService.counts().today;
+      todayBadge.textContent = todayCount > 0 ? String(todayCount) : '';
+      todayBadge.hidden = todayCount === 0;
+    }
+  }
+
   function buildLayout() {
     const sideNav = document.getElementById('side-nav');
     const mainContent = document.getElementById('main-content');
     const bottomNav = document.getElementById('bottom-nav');
-    const fab = document.getElementById('fab');
 
-    // ---------- Side navigation (desktop) ----------
     if (sideNav) {
       sideNav.innerHTML = `
-        <div class="side-nav-brand">${I.get('check-square', 24)}<span>Planner Pro</span></div>
-        ${navItemsHTML('side-nav-item')}
-        <div class="side-nav-section">
-          <button class="btn btn-primary btn-block" data-add-task>${I.get('plus', 18)} Новая задача</button>
+        <div class="side-nav-brand">
+          <span class="side-brand-icon">${I.get('check-square', 22)}</span>
+          <span class="side-brand-name">Planner Pro</span>
+          <button type="button" class="btn btn-icon btn-ghost drawer-close-btn" aria-label="Закрыть меню">${I.get('x', 20)}</button>
+        </div>
+
+        <div class="side-nav-group">
+          <a class="nav-item side-nav-item" href="#/dashboard" data-route="dashboard">${I.get('home', 20)}<span>Сегодня</span><span class="nav-badge" id="side-today-badge" hidden></span></a>
+          <a class="nav-item side-nav-item" href="#/tasks" data-route="tasks">${I.get('check-square', 20)}<span>Дела</span></a>
+          <a class="nav-item side-nav-item" href="#/calendar" data-route="calendar">${I.get('calendar', 20)}<span>Календарь</span></a>
+          <a class="nav-item side-nav-item" href="#/notes" data-route="notes">${I.get('note', 20)}<span>Заметки</span></a>
+        </div>
+
+        <div class="side-nav-divider"></div>
+
+        <div class="side-nav-section-head">
+          <span>Проекты</span>
+          <button type="button" class="side-add-proj" data-side-add-proj aria-label="Новый проект" title="Новый проект">${I.get('plus', 16)}</button>
+        </div>
+        <div id="side-nav-projects" class="side-nav-projects"></div>
+
+        <div class="side-nav-divider"></div>
+
+        <div class="side-nav-group">
+          <a class="nav-item side-nav-item" href="#/projects" data-route="projects">${I.get('folder', 20)}<span>Все проекты</span></a>
+          <a class="nav-item side-nav-item" href="#/stats" data-route="stats">${I.get('chart', 20)}<span>Статистика</span></a>
+          <a class="nav-item side-nav-item" href="#/trash" data-route="trash">${I.get('trash', 20)}<span>Корзина</span><span class="nav-badge" id="side-trash-badge" hidden></span></a>
+          <a class="nav-item side-nav-item" href="#/settings" data-route="settings">${I.get('settings', 20)}<span>Настройки</span></a>
+        </div>
+
+        <div class="side-nav-footer">
+          <button type="button" class="btn btn-primary btn-block" data-add-task>${I.get('plus', 18)}<span>Новая задача</span></button>
+          <div class="side-version">v${esc(window.APP_VERSION)}</div>
         </div>`;
     }
 
-    // ---------- Main content ----------
     if (mainContent) {
       mainContent.innerHTML = `
         <header class="topbar">
-          <button class="btn btn-icon btn-ghost menu-btn" aria-label="Открыть меню">${I.get('menu', 22)}</button>
-          <span class="topbar-title">Planner Pro</span>
+          <button type="button" class="btn btn-icon btn-ghost menu-btn" aria-label="Открыть меню" aria-expanded="false" aria-controls="side-nav">${I.get('menu', 22)}</button>
+          <span class="topbar-title">Сегодня</span>
           <div class="topbar-actions">
-            <button class="btn btn-icon btn-ghost" data-search-btn aria-label="Поиск">${I.get('search', 20)}</button>
-            <button class="btn btn-icon btn-ghost" data-theme-toggle aria-label="Переключить тему"></button>
+            <button type="button" class="btn btn-icon btn-ghost" data-search-btn aria-label="Поиск">${I.get('search', 20)}</button>
+            <button type="button" class="btn btn-icon btn-ghost" data-theme-toggle aria-label="Переключить тему"></button>
           </div>
         </header>
         <div id="view-container" class="view-container"></div>`;
     }
 
-    // ---------- Bottom navigation (mobile) ----------
     if (bottomNav) {
-      bottomNav.innerHTML = bottomNavHTML('bottom-nav-item');
+      const items = [
+        ['dashboard', 'home', 'Сегодня'],
+        ['tasks', 'check-square', 'Дела'],
+        ['calendar', 'calendar', 'Календарь'],
+        ['notes', 'note', 'Заметки']
+      ];
+      bottomNav.innerHTML = items.map(([route, icon, label]) =>
+        `<a class="nav-item bottom-nav-item" href="#/${route}" data-route="${route}">${I.get(icon, 22)}<span>${label}</span></a>`
+      ).join('');
     }
 
+    renderSideNavProjects();
+    updateSideNavBadges();
     wireLayout();
   }
 
-  function navItemsHTML(itemClass = 'nav-item') {
-    const items = [
-      ['dashboard', 'home', 'Главная'],
-      ['tasks', 'check-square', 'Задачи'],
-      ['calendar', 'calendar', 'Календарь'],
-      ['notes', 'note', 'Заметки'],
-      ['projects', 'folder', 'Проекты'],
-      ['stats', 'chart', 'Статистика'],
-      ['settings', 'settings', 'Настройки']
-    ];
-    return items.map(([route, icon, label]) =>
-      `<a class="${itemClass}" href="#/${route}" data-route="${route}">${I.get(icon, 20)}<span>${label}</span></a>`
-    ).join('');
-  }
-
-  function bottomNavHTML(itemClass = 'nav-item') {
-    const items = [
-      ['dashboard', 'home', 'Главная'],
-      ['tasks', 'check-square', 'Задачи'],
-      ['calendar', 'calendar', 'Календарь'],
-      ['notes', 'note', 'Заметки']
-    ];
-    return items.map(([route, icon, label]) =>
-      `<a class="${itemClass}" href="#/${route}" data-route="${route}">${I.get(icon, 22)}<span>${label}</span></a>`
-    ).join('');
-  }
-
   function wireLayout() {
-    // Тема: иконка + переключение
     const themeBtn = document.querySelector('[data-theme-toggle]');
     if (themeBtn) {
       function renderThemeIcon() {
@@ -104,103 +299,38 @@
         Store.updateSettings({ mode });
         U.applyTheme(Store.state.settings.theme, mode);
         renderThemeIcon();
-        U.haptic(10);
+        U.haptic(8);
       });
+      Store.on('settings', renderThemeIcon);
     }
 
-    // Кнопка меню (мобильная) → открывает сайдбар как drawer
-    const menuBtn = document.querySelector('.menu-btn');
-    if (menuBtn) {
-      menuBtn.addEventListener('click', () => {
-        const sidebar = document.getElementById('side-nav');
-        if (!sidebar) return;
-        sidebar.classList.add('open');
+    document.querySelector('.menu-btn')?.addEventListener('click', toggleDrawer);
+    document.querySelector('.drawer-close-btn')?.addEventListener('click', closeDrawer);
+    document.querySelector('#fab')?.addEventListener('click', toggleFabMenu);
 
-        const backdrop = document.createElement('div');
-        backdrop.className = 'modal-backdrop visible';
-        backdrop.style.zIndex = 'calc(var(--z-sidebar) - 1)';
-        backdrop.addEventListener('click', () => {
-          sidebar.classList.remove('open');
-          backdrop.remove();
-        });
-        document.body.appendChild(backdrop);
-      });
-    }
-
-    // FAB → быстрое меню
-    const fab = document.getElementById('fab');
-    if (fab) {
-      fab.addEventListener('click', openFabMenu);
-    }
-
-    // Sidebar кнопка новой задачи
-    const addTaskBtn = document.querySelector('[data-add-task]');
-    if (addTaskBtn) {
-      addTaskBtn.addEventListener('click', () => {
-        window.PlannerViews.openTaskModal();
-      });
-    }
-
-    // Поиск в топбаре
-    const searchBtn = document.querySelector('[data-search-btn]');
-    if (searchBtn) {
-      searchBtn.addEventListener('click', () => {
-        Store.navigate('tasks');
-        setTimeout(() => {
-          document.querySelector('.search-bar input')?.focus();
-        }, 100);
-      });
-    }
-  }
-
-  /* ==================== FAB quick menu ==================== */
-
-  function openFabMenu() {
-    U.haptic(10);
-
-    const actions = [
-      { icon: 'check-square', label: 'Задача', onClick: () => window.PlannerViews.openTaskModal() },
-      { icon: 'note', label: 'Заметка', onClick: () => window.PlannerViews.openNoteEditor() },
-      { icon: 'calendar', label: 'На дату', onClick: () => {
-        const iso = U.todayISO();
-        window.PlannerViews.openTaskModal(null, { dueDate: iso });
-      } },
-      { icon: 'folder', label: 'Проект', onClick: () => { Store.navigate('projects'); } }
-    ];
-
-    const root = document.getElementById('modal-root');
-    if (!root) return;
-
-    const backdrop = document.createElement('div');
-    backdrop.className = 'modal-backdrop';
-    backdrop.style.background = 'transparent';
-    backdrop.style.zIndex = 'calc(var(--z-fab) - 1)';
-
-    const menu = document.createElement('div');
-    menu.className = 'fab-menu';
-
-    actions.forEach(({ icon, label, onClick }) => {
-      const item = document.createElement('button');
-      item.className = 'fab-menu-item';
-      item.innerHTML = `${I.get(icon, 20)}<span>${U.escapeHTML(label)}</span>`;
-      item.addEventListener('click', () => { close(); onClick(); });
-      menu.appendChild(item);
+    document.querySelector('[data-add-task]')?.addEventListener('click', () => {
+      closeDrawer();
+      window.PlannerViews.openTaskModal(null, { dueDate: U.todayISO() });
     });
 
-    backdrop.appendChild(menu);
-    root.appendChild(backdrop);
+    document.querySelector('[data-side-add-proj]')?.addEventListener('click', () => {
+      closeDrawer();
+      window.PlannerViews.openProjectModal();
+    });
 
-    let closed = false;
+    document.querySelectorAll('#side-nav .nav-item').forEach((link) => {
+      link.addEventListener('click', () => closeDrawer());
+    });
 
-    function close() {
-      if (closed) return;
-      closed = true;
-      backdrop.classList.remove('visible');
-      setTimeout(() => backdrop.remove(), 300);
-    }
-
-    backdrop.addEventListener('click', close);
-    requestAnimationFrame(() => requestAnimationFrame(() => backdrop.classList.add('visible')));
+    document.querySelector('[data-search-btn]')?.addEventListener('click', () => {
+      closeOverlays();
+      if (Store.state.route.view !== 'tasks') {
+        Store.navigate('tasks', { tab: 'all' });
+      }
+      setTimeout(() => {
+        document.querySelector('.search-bar input')?.focus();
+      }, 120);
+    });
   }
 
   /* ==================== Splash screen ==================== */
@@ -209,8 +339,7 @@
     const splash = document.getElementById('splash-screen');
     if (!splash) return;
     splash.classList.add('hidden');
-    // Удаляем из DOM после завершения анимации
-    setTimeout(() => splash.remove(), 400);
+    setTimeout(() => splash.remove(), 380);
   }
 
   function updateSplashStatus(text) {
@@ -218,30 +347,128 @@
     if (el) el.textContent = text;
   }
 
-  /* ==================== PWA install prompt ==================== */
+  /* ==================== Offline indicator ==================== */
+
+  function setupOfflineIndicator() {
+    const indicator = document.createElement('div');
+    indicator.className = 'offline-indicator';
+    indicator.innerHTML = `${I.get('wifiOff', 16)}<span>Нет сети — работаем офлайн</span>`;
+    document.body.appendChild(indicator);
+
+    function update(online) {
+      indicator.classList.toggle('visible', !online);
+    }
+
+    update(navigator.onLine);
+    window.addEventListener('online', () => {
+      update(true);
+      Toast.success('Подключение восстановлено');
+    });
+    window.addEventListener('offline', () => update(false));
+  }
+
+  /* ==================== PWA Install ==================== */
 
   function setupPWA() {
     window.addEventListener('beforeinstallprompt', (e) => {
       e.preventDefault();
       Store.state.installPromptEvent = e;
-      Toast.info('Приложение можно установить', 4000);
     });
-
     window.addEventListener('appinstalled', () => {
       Store.state.installPromptEvent = null;
       Toast.success('Planner Pro установлен');
     });
   }
 
+  /* ==================== Bulk mode bar ==================== */
+
+  function setupBulkMode() {
+    const viewContainer = document.getElementById('view-container');
+    if (!viewContainer) return;
+
+    const observer = new MutationObserver(() => {
+      if (!Store.state.bulkMode) {
+        viewContainer.querySelectorAll('.task-item').forEach((item) => {
+          if (item.dataset.bulkBound) return;
+          item.dataset.bulkBound = '1';
+          U.attachLongPress(item, () => {
+            Store.toggleBulkMode(true);
+            Store.toggleBulkItem(item.dataset.id);
+            window.PlannerRouter.render();
+          });
+        });
+      }
+    });
+    observer.observe(viewContainer, { childList: true, subtree: true });
+
+    Store.on(['bulkSelection', 'bulkMode'], renderBulkBar);
+
+    function renderBulkBar() {
+      let bar = document.querySelector('.bulk-bar');
+      const count = Store.state.bulkSelection.size;
+
+      if (!Store.state.bulkMode || count === 0) {
+        bar?.remove();
+        return;
+      }
+
+      if (!bar) {
+        bar = C.bulkBar(count, [
+          {
+            icon: 'check',
+            label: 'Выполнить выбранные',
+            onClick: async () => {
+              await S.TaskService.bulkAction(Store.selectedIds, 'complete');
+              Toast.success('Задачи отмечены');
+              exitBulk();
+            }
+          },
+          {
+            icon: 'trash',
+            label: 'Удалить в корзину',
+            danger: true,
+            onClick: async () => {
+              await S.TaskService.bulkAction(Store.selectedIds, 'delete');
+              Toast.info('Перемещено в корзину');
+              exitBulk();
+            }
+          },
+          {
+            icon: 'closeSquare',
+            label: 'Отменить выбор',
+            onClick: exitBulk
+          }
+        ]);
+        document.body.appendChild(bar);
+      } else {
+        const strong = bar.querySelector('strong');
+        if (strong) strong.textContent = String(count);
+      }
+
+      function exitBulk() {
+        Store.toggleBulkMode(false);
+        bar?.remove();
+        window.PlannerRouter.render();
+      }
+    }
+  }
+
   /* ==================== Keyboard shortcuts ==================== */
 
   function setupShortcuts() {
     document.addEventListener('keydown', (e) => {
-      if (e.target.matches('input, textarea, [contenteditable]')) return;
+      if (e.key === 'Escape') {
+        if (C.Modal.hasOpen()) return;
+        if (activeFabMenu) { closeFabMenu(); return; }
+        if (drawerOpen) { closeDrawer(); return; }
+        return;
+      }
+      if (C.Modal.hasOpen()) return;
+      if (e.target.matches('input, textarea, [contenteditable="true"]')) return;
       if (e.ctrlKey || e.metaKey || e.altKey) return;
 
       switch (e.key.toLowerCase()) {
-        case 'n': window.PlannerViews.openTaskModal(); break;
+        case 'n': window.PlannerViews.openTaskModal(null, { dueDate: U.todayISO() }); break;
         case 'j': Store.navigate('tasks'); break;
         case 'c': Store.navigate('calendar'); break;
         case 'k': Store.navigate('notes'); break;
@@ -258,181 +485,21 @@
   function showShortcutsHelp() {
     C.Modal.open({
       title: 'Горячие клавиши',
+      size: 'compact',
+      autoFocus: false,
       content: `
-        <div class="legend">
-          <div class="legend-item"><kbd>N</kbd> — новая задача</div>
-          <div class="legend-item"><kbd>J</kbd> — задачи</div>
-          <div class="legend-item"><kbd>C</kbd> — календарь</div>
-          <div class="legend-item"><kbd>K</kbd> — заметки</div>
-          <div class="legend-item"><kbd>/</kbd> — поиск</div>
-          <div class="legend-item"><kbd>?</kbd> — эта справка</div>
+        <div class="legend" style="gap:10px">
+          <div class="legend-item"><kbd>N</kbd><span>Новая задача</span></div>
+          <div class="legend-item"><kbd>J</kbd><span>Раздел «Дела»</span></div>
+          <div class="legend-item"><kbd>C</kbd><span>Календарь</span></div>
+          <div class="legend-item"><kbd>K</kbd><span>Заметки</span></div>
+          <div class="legend-item"><kbd>/</kbd><span>Поиск</span></div>
+          <div class="legend-item"><kbd>Esc</kbd><span>Закрыть окно или меню</span></div>
         </div>`
     });
   }
 
-  /* ==================== Init ==================== */
-
-  async function init() {
-    updateSplashStatus('Загрузка настроек…');
-
-    // Загружаем настройки
-    const savedTheme = await window.PlannerDB.getSetting('theme', 'ocean');
-    const savedMode = await window.PlannerDB.getSetting('mode',
-      matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
-
-    Store.updateSettings({ theme: savedTheme, mode: savedMode });
-    U.applyTheme(savedTheme, savedMode);
-
-    // Сохраняем настройки при изменении
-    Store.on('settings', (s) => {
-      window.PlannerDB.setSetting('theme', s.theme);
-      window.PlannerDB.setSetting('mode', s.mode);
-    });
-
-    updateSplashStatus('Загрузка данных…');
-
-    // Загружаем данные
-    try {
-      await Promise.all([
-        S.TaskService.loadAll(),
-        S.NoteService.loadAll(),
-        S.ProjectService.loadAll(),
-        S.TagService.loadAll()
-      ]);
-    } catch (err) {
-      console.error('[init] Data load failed:', err);
-      Toast.error('Не удалось загрузить данные');
-    }
-
-    // Чистим просроченную корзину
-    await Promise.all([S.TaskService.purgeExpired(), S.NoteService.purgeExpired()]);
-
-    updateSplashStatus('Запуск…');
-
-    // Строим интерфейс (наполняем существующие контейнеры)
-    buildLayout();
-
-    // Показываем приложение, скрываем сплэш
-    const app = document.getElementById('app');
-    if (app) app.hidden = false;
-    hideSplash();
-
-    // Стартуем роутер
-    window.PlannerRouter.start();
-
-    // PWA + shortcuts
-    setupPWA();
-    setupShortcuts();
-
-    // Перерисовка активного экрана при изменении данных
-    let rerenderTimer;
-    Store.on(['tasks', 'notes', 'projects'], () => {
-      clearTimeout(rerenderTimer);
-      rerenderTimer = setTimeout(() => window.PlannerRouter.render(), 50);
-    });
-
-    Store.state.loading = false;
-    console.log(`[Planner Pro] v${APP_VERSION} ready`);
-  }
-
-  document.addEventListener('DOMContentLoaded', init);
-})();
-
-(function () {
-  'use strict';
-
-  const U = window.PlannerUtils;
-  const I = window.PlannerIcons;
-  const C = window.PlannerComponents;
-  const S = window.PlannerServices;
-  const Store = window.PlannerStore;
-  const Toast = window.PlannerToast;
-
-  /* ==================== Offline indicator ==================== */
-
-  function setupOfflineIndicator() {
-    const indicator = document.createElement('div');
-    indicator.className = 'offline-indicator';
-    indicator.innerHTML = `${I.get('alertCircle', 16)} Нет подключения — работаем офлайн`;
-    document.body.appendChild(indicator);
-
-    function update(online) {
-      indicator.classList.toggle('visible', !online);
-    }
-
-    update(navigator.onLine);
-    window.addEventListener('online', () => {
-      update(true);
-      Toast.success('Соединение восстановлено');
-    });
-    window.addEventListener('offline', () => update(false));
-  }
-
-  /* ==================== Bulk selection mode ==================== */
-
-  function setupBulkMode() {
-    const viewContainer = document.getElementById('view-container');
-    if (!viewContainer) return;
-
-    // Long press на задаче → вход в bulk-режим и выбор элемента
-    const observer = new MutationObserver(() => {
-      if (!Store.state.bulkMode) {
-        document.querySelectorAll('.task-item').forEach((item) => {
-          if (item.dataset.bulkBound) return;
-          item.dataset.bulkBound = '1';
-          U.attachLongPress(item, () => {
-            Store.toggleBulkMode(true);
-            Store.toggleBulkItem(item.dataset.id);
-            renderBulkBar();
-          });
-        });
-      }
-    });
-    observer.observe(viewContainer, { childList: true, subtree: true });
-
-    Store.on('bulkSelection', renderBulkBar);
-
-    function renderBulkBar() {
-      let bar = document.querySelector('.bulk-bar');
-      const count = Store.state.bulkSelection.size;
-
-      if (!Store.state.bulkMode || count === 0) {
-        bar?.remove();
-        return;
-      }
-
-      if (!bar) {
-        bar = C.bulkBar(count, [
-          { icon: 'check', label: 'Выполнить выбранные', onClick: async () => {
-            await S.TaskService.bulkAction(Store.selectedIds, 'complete');
-            Toast.success('Задачи выполнены');
-            exitBulk();
-          } },
-          { icon: 'archive', label: 'В архив', onClick: async () => {
-            await S.TaskService.bulkAction(Store.selectedIds, 'archive');
-            Toast.info('Перемещено в архив');
-            exitBulk();
-          } },
-          { icon: 'trash', label: 'Удалить', danger: true, onClick: async () => {
-            await S.TaskService.bulkAction(Store.selectedIds, 'delete');
-            Toast.info('Перемещено в корзину');
-            exitBulk();
-          } },
-          { icon: 'closeSquare', label: 'Отменить выбор', onClick: exitBulk }
-        ]);
-        document.body.appendChild(bar);
-      } else {
-        bar.querySelector('strong').textContent = count;
-      }
-
-      function exitBulk() {
-        Store.toggleBulkMode(false);
-        bar?.remove();
-      }
-    }
-  }
-
-  /* ==================== Drag & drop (desktop reorder) ==================== */
+  /* ==================== Drag & drop reorder ==================== */
 
   function setupDragAndDrop() {
     const container = document.getElementById('view-container');
@@ -440,7 +507,7 @@
 
     container.addEventListener('dragstart', (e) => {
       const item = e.target.closest('.task-item');
-      if (!item) return;
+      if (!item || Store.state.bulkMode) return;
       e.dataTransfer.setData('text/plain', item.dataset.id);
       item.classList.add('dragging');
       e.dataTransfer.effectAllowed = 'move';
@@ -464,20 +531,16 @@
       const draggedId = e.dataTransfer.getData('text/plain');
       const target = e.target.closest('.task-item');
       if (!draggedId || !target || target.dataset.id === draggedId) return;
-
-      const dragged = Store.state.tasks.find((t) => t.id === draggedId);
       const onto = Store.state.tasks.find((t) => t.id === target.dataset.id);
-      if (!dragged || !onto) return;
-
-      await S.TaskService.update(dragged.id, {
+      if (!onto) return;
+      await S.TaskService.update(draggedId, {
         dueDate: onto.dueDate,
         priority: onto.priority
       });
-      Toast.info(`«${dragged.title}» перенесено к «${onto.title}»`);
     });
   }
 
-  /* ==================== Auto-backup (раз в день) ==================== */
+  /* ==================== Auto-backup (once a day) ==================== */
 
   async function maybeAutoBackup() {
     try {
@@ -486,93 +549,98 @@
       if (last !== today) {
         await window.PlannerDB.createBackup();
         await window.PlannerDB.setMeta('lastAutoBackup', today);
-        console.log('[backup] Daily auto-backup created');
       }
     } catch (err) {
       console.warn('[backup] Auto-backup failed:', err);
     }
   }
 
-  /* ==================== First-run onboarding ==================== */
+  /* ==================== Init ==================== */
 
-  async function maybeOnboarding() {
-    const seen = await window.PlannerDB.getSetting('onboardingDone', false);
-    if (seen) return;
+  async function init() {
+    updateSplashStatus('Загрузка настроек…');
 
-    C.Modal.open({
-      title: 'Добро пожаловать в Planner Pro!',
-      content: `
-        <div class="legend" style="gap:14px">
-          <div class="legend-item">${I.get('check-square', 18)} Задачи с приоритетами, повторами и подзадачами</div>
-          <div class="legend-item">${I.get('calendar', 18)} Календарь и таймлайн дня</div>
-          <div class="legend-item">${I.get('note', 18)} Быстрые заметки с форматированием</div>
-          <div class="legend-item">${I.get('chart', 18)} Статистика продуктивности</div>
-          <div class="legend-item">${I.get('smartphone', 18)} Полностью офлайн — данные только на устройстве</div>
-        </div>
-        <p style="font-size:13px;color:var(--text-tertiary);margin-top:12px">
-          Свайпните задачу вправо — выполнить, влево — удалить. Удерживайте для массового выбора.
-        </p>`,
-      onMount(sheet, close) {
-        const btn = document.createElement('button');
-        btn.className = 'btn btn-primary btn-block';
-        btn.style.marginTop = '16px';
-        btn.textContent = 'Начать';
-        btn.addEventListener('click', async () => {
-          await window.PlannerDB.setSetting('onboardingDone', true);
-          close();
-        });
-        sheet.querySelector('.modal-body').appendChild(btn);
-      }
+    const savedTheme = await window.PlannerDB.getSetting('theme', 'ocean');
+    const savedMode = await window.PlannerDB.getSetting(
+      'mode',
+      matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
+    );
+    const savedStartView = await window.PlannerDB.getSetting('startView', 'dashboard');
+    const savedCompact = await window.PlannerDB.getSetting('compact', false);
+
+    Store.updateSettings({
+      theme: savedTheme,
+      mode: savedMode,
+      startView: savedStartView,
+      compact: Boolean(savedCompact)
     });
-  }
+    U.applyTheme(savedTheme, savedMode);
+    document.body.classList.toggle('compact-mode', Boolean(savedCompact));
 
-  /* ==================== Visibility change: refresh data ==================== */
-
-  function setupVisibilityRefresh() {
-    document.addEventListener('visibilitychange', async () => {
-      if (document.visibilityState !== 'visible') return;
-      // Обновляем данные при возврате на вкладку (если прошло > 5 мин)
-      const last = Number(sessionStorage.getItem('lastVisibleRefresh') || 0);
-      if (Date.now() - last > 5 * 60 * 1000) {
-        sessionStorage.setItem('lastVisibleRefresh', String(Date.now()));
-        await Promise.all([
-          S.TaskService.loadAll(),
-          S.NoteService.loadAll()
-        ]);
-        window.PlannerRouter.render();
-      }
+    Store.on('settings', (s) => {
+      window.PlannerDB.setSetting('theme', s.theme);
+      window.PlannerDB.setSetting('mode', s.mode);
+      window.PlannerDB.setSetting('startView', s.startView);
+      window.PlannerDB.setSetting('compact', Boolean(s.compact));
     });
-  }
 
-  /* ==================== Error boundary ==================== */
+    updateSplashStatus('Загрузка данных…');
+
+    try {
+      await Promise.all([
+        S.TaskService.loadAll(),
+        S.NoteService.loadAll(),
+        S.ProjectService.loadAll(),
+        S.TagService.loadAll()
+      ]);
+      await Promise.all([S.TaskService.purgeExpired(), S.NoteService.purgeExpired()]);
+    } catch (err) {
+      console.error('[init] Data load failed:', err);
+      Toast.error('Не удалось загрузить данные');
+    }
+
+    updateSplashStatus('Запуск…');
+    buildLayout();
+
+    const app = document.getElementById('app');
+    if (app) app.hidden = false;
+    hideSplash();
+
+    window.PlannerRouter.start();
+
+    setupOfflineIndicator();
+    setupPWA();
+    setupBulkMode();
+    setupDragAndDrop();
+    setupShortcuts();
+    maybeAutoBackup();
+
+    let rerenderTimer;
+    Store.on(['tasks', 'notes', 'projects'], () => {
+      renderSideNavProjects();
+      updateSideNavBadges();
+      clearTimeout(rerenderTimer);
+      rerenderTimer = setTimeout(() => window.PlannerRouter.render(), 40);
+    });
+
+    Store.state.loading = false;
+    console.log(`[Planner Pro] v${window.APP_VERSION} ready`);
+  }
 
   window.addEventListener('error', (e) => {
     console.error('[global]', e.error || e.message);
   });
-
   window.addEventListener('unhandledrejection', (e) => {
     console.error('[unhandled rejection]', e.reason);
   });
 
-  /* ==================== Расширение init (хук после части 1) ==================== */
-
-  // Часть 1 объявляет init внутри IIFE — здесь добавляем пост-инициализацию
-  // через событие готовности роутера.
-  window.addEventListener('planner:ready', () => {
-    setupOfflineIndicator();
-    setupBulkMode();
-    setupDragAndDrop();
-    setupVisibilityRefresh();
-    maybeAutoBackup();
-    maybeOnboarding();
-  });
-
-  // Диспатчим событие после старта роутера (патчим start)
-  const origStart = window.PlannerRouter.start.bind(window.PlannerRouter);
-  window.PlannerRouter.start = function (...args) {
-    origStart(...args);
-    requestAnimationFrame(() =>
-      window.dispatchEvent(new CustomEvent('planner:ready'))
-    );
+  window.PlannerApp = {
+    closeOverlays,
+    closeFabMenu,
+    closeDrawer,
+    toggleFabMenu,
+    toggleDrawer
   };
+
+  document.addEventListener('DOMContentLoaded', init);
 })();

@@ -1,126 +1,291 @@
 /* ============================================================
-   Planner Pro — SW registration & update flow  (v1.0.1)
-   Регистрация, периодическая проверка обновлений,
-   тост «Доступно обновление» с анти-наггингом (24 ч)
+   Planner Pro — Service Worker registration & Updater (v2.0.0)
+   Регистрация без ?v=, повторные попытки, проверка version.json,
+   анти-наггинг по удалённой версии, window.PlannerUpdater API.
 ============================================================ */
 (function () {
   'use strict';
 
-  const BASE = window.APP_BASE || '/PlannerPro/';
-  const UPDATE_TOAST_KEY = 'planner_update_dismissed_v';
+  const DISMISSED_KEY = 'planner_update_dismissed_version';
+  const CHECK_INTERVAL = 30 * 60 * 1000;
+  const MAX_RETRIES = 3;
 
-  if (!('serviceWorker' in navigator)) return;
+  let registration = null;
+  let reloading = false;
+  let updateBannerVisible = false;
+  let swStatus = 'unsupported';
+  let activeSwVersion = null;
+  let latestVersionInfo = null;
 
-  window.addEventListener('load', () => {
-    navigator.serviceWorker
-      .register(`${BASE}sw.js?v=${window.APP_VERSION}`)
-      .then((registration) => {
-        console.log('[SW] Registered, scope:', registration.scope);
-
-        // Проверяем обновления при каждой загрузке страницы
-        registration.update().catch(() => {});
-
-        // Периодическая проверка обновлений (каждые 30 минут)
-        setInterval(() => {
-          registration.update().catch(() => {});
-        }, 30 * 60 * 1000);
-
-        // Новый SW уже ждёт активации → показываем тост обновления
-        // ВАЖНО: проверяем наличие активного контроллера,
-        // чтобы не показать тост при самой первой загрузке
-        // (когда SW только устанавливается впервые)
-        if (registration.waiting && navigator.serviceWorker.controller) {
-          notifyUpdate(registration.waiting);
-        }
-
-        registration.addEventListener('updatefound', () => {
-          const newWorker = registration.installing;
-          if (!newWorker) return;
-          newWorker.addEventListener('statechange', () => {
-            if (
-              newWorker.state === 'installed' &&
-              navigator.serviceWorker.controller
-            ) {
-              notifyUpdate(newWorker);
-            }
-          });
-        });
-      })
-      .catch((err) =>
-        console.warn('[SW] Registration failed:', err)
-      );
-  });
-
-  function notifyUpdate(worker) {
-    // Не напоминаем повторно, если пользователь уже закрыл тост
-    // для этой версии в течение последних 24 часов
-    try {
-      const dismissed = JSON.parse(
-        localStorage.getItem(UPDATE_TOAST_KEY) || '{"v":"","t":0}'
-      );
-      if (
-        dismissed.v === window.APP_VERSION &&
-        Date.now() - dismissed.t < 24 * 60 * 60 * 1000
-      ) {
-        return;
-      }
-    } catch (_) { /* ignore */ }
-
-    // Небольшая задержка, чтобы UI был готов
-    setTimeout(() => {
-      if (window.PlannerToast && typeof window.PlannerToast.update === 'function') {
-        window.PlannerToast.update({
-          message: 'Доступно обновление приложения',
-          actionLabel: 'Обновить',
-          onAction: () => applyUpdate(worker)
-        });
-      } else {
-        fallbackToast(worker);
-      }
-    }, 1500);
+  function isSecureContextAllowed() {
+    return (
+      location.protocol === 'https:' ||
+      location.hostname === 'localhost' ||
+      location.hostname === '127.0.0.1'
+    );
   }
 
-  function applyUpdate(worker) {
-    // Запоминаем, что пользователь отклонил обновление этой версии
-    try {
-      localStorage.setItem(UPDATE_TOAST_KEY, JSON.stringify({
-        v: window.APP_VERSION,
-        t: Date.now()
-      }));
-    } catch (_) { /* ignore */ }
+  function compareVersions(a, b) {
+    const pa = String(a || '0.0.0').split('.').map((n) => parseInt(n, 10) || 0);
+    const pb = String(b || '0.0.0').split('.').map((n) => parseInt(n, 10) || 0);
+    for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+      const da = pa[i] || 0;
+      const db = pb[i] || 0;
+      if (da > db) return 1;
+      if (da < db) return -1;
+    }
+    return 0;
+  }
 
-    worker.postMessage({ type: 'SKIP_WAITING' });
+  async function fetchVersionInfo() {
+    try {
+      const res = await fetch(`./version.json?t=${Date.now()}`, { cache: 'no-store' });
+      if (!res.ok) return null;
+      const info = await res.json();
+      latestVersionInfo = info;
+      return info;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function askWorkerVersion(worker) {
+    return new Promise((resolve) => {
+      if (!worker) return resolve(null);
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          resolve(null);
+        }
+      }, 1500);
+      try {
+        const channel = new MessageChannel();
+        channel.port1.onmessage = (e) => {
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            resolve(e.data || null);
+          }
+        };
+        worker.postMessage({ type: 'GET_VERSION' }, [channel.port2]);
+      } catch (_) {
+        clearTimeout(timer);
+        resolve(null);
+      }
+    });
+  }
+
+  async function registerSW() {
+    if (!('serviceWorker' in navigator)) {
+      swStatus = 'unsupported';
+      return null;
+    }
+    if (!isSecureContextAllowed()) {
+      swStatus = 'insecure';
+      return null;
+    }
+
+    swStatus = 'registering';
+    for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
+      try {
+        registration = await navigator.serviceWorker.register('./sw.js', {
+          scope: './',
+          updateViaCache: 'none'
+        });
+        swStatus = 'registered';
+        bindRegistrationEvents(registration);
+
+        const active = registration.active || navigator.serviceWorker.controller;
+        if (active) {
+          const info = await askWorkerVersion(active);
+          if (info && info.version) activeSwVersion = info.version;
+          swStatus = 'ready';
+        }
+
+        if (registration.waiting && navigator.serviceWorker.controller) {
+          const info = await fetchVersionInfo();
+          notifyUpdate(registration.waiting, info?.version);
+        }
+
+        // Check freshness right after load
+        setTimeout(() => { verifyCacheFreshness(false); }, 2500);
+        // Periodic check
+        setInterval(() => { verifyCacheFreshness(false); }, CHECK_INTERVAL);
+
+        return registration;
+      } catch (err) {
+        swStatus = 'error';
+        console.warn(`[SW] Registration attempt ${attempt} failed:`, err);
+        if (attempt < MAX_RETRIES) {
+          await new Promise((r) => setTimeout(r, 1000 * attempt));
+        }
+      }
+    }
+    return null;
+  }
+
+  function bindRegistrationEvents(reg) {
+    reg.addEventListener('updatefound', () => {
+      const installing = reg.installing;
+      if (!installing) return;
+      installing.addEventListener('statechange', async () => {
+        if (installing.state === 'activated') {
+          swStatus = 'ready';
+          const info = await askWorkerVersion(installing);
+          if (info && info.version) activeSwVersion = info.version;
+        }
+        if (installing.state === 'installed' && navigator.serviceWorker.controller) {
+          const info = await fetchVersionInfo();
+          notifyUpdate(installing, info?.version);
+        }
+      });
+    });
+
     navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (reloading) return;
+      reloading = true;
       window.location.reload();
     });
   }
 
-  /**
-   * Фолбэк-тост, если приложение ещё не загрузило свой Toast-модуль.
-   * Создаётся простым DOM-элементом со стилями из styles.css.
-   */
-  function fallbackToast(worker) {
-    let root = document.getElementById('toast-root');
-    if (!root) {
-      root = document.createElement('div');
-      root.id = 'toast-root';
-      document.body.appendChild(root);
+  function getDismissedVersion() {
+    try {
+      return localStorage.getItem(DISMISSED_KEY) || '';
+    } catch (_) {
+      return '';
+    }
+  }
+
+  function setDismissedVersion(version) {
+    try {
+      if (version) localStorage.setItem(DISMISSED_KEY, String(version));
+      else localStorage.removeItem(DISMISSED_KEY);
+    } catch (_) { /* ignore */ }
+  }
+
+  function notifyUpdate(worker, remoteVersion, force = false) {
+    if (updateBannerVisible && !force) return;
+
+    const targetVersion = remoteVersion || 'new';
+    if (!force && targetVersion !== 'new' && getDismissedVersion() === targetVersion) {
+      return;
     }
 
-    const toast = document.createElement('div');
-    toast.className = 'toast toast-info';
-    toast.setAttribute('role', 'alert');
-    toast.innerHTML = '<span>Доступно обновление</span>';
+    if (window.PlannerStore) {
+      window.PlannerStore.state.isUpdateAvailable = true;
+    }
 
-    const btn = document.createElement('button');
-    btn.className = 'btn btn-primary';
-    btn.textContent = 'Обновить';
-    btn.addEventListener('click', () => {
-      applyUpdate(worker);
-      toast.remove();
-    });
+    const show = () => {
+      if (window.PlannerToast && typeof window.PlannerToast.update === 'function') {
+        updateBannerVisible = true;
+        const label = remoteVersion ? `Доступна версия v${remoteVersion}` : 'Доступно обновление приложения';
+        window.PlannerToast.update({
+          message: label,
+          actionLabel: 'Обновить',
+          dismissible: true,
+          onAction: () => {
+            updateBannerVisible = false;
+            setDismissedVersion('');
+            applyUpdate(worker);
+          },
+          onDismiss: () => {
+            updateBannerVisible = false;
+            if (remoteVersion) setDismissedVersion(remoteVersion);
+          }
+        });
+      }
+    };
 
-    toast.appendChild(btn);
-    root.appendChild(toast);
+    setTimeout(show, 600);
   }
+
+  function applyUpdate(worker) {
+    const target = worker || registration?.waiting;
+    if (target) {
+      target.postMessage({ type: 'SKIP_WAITING' });
+      // Fallback reload if controllerchange doesn't fire within 2s
+      setTimeout(() => {
+        if (!reloading) {
+          reloading = true;
+          window.location.reload();
+        }
+      }, 2000);
+    } else {
+      window.location.reload();
+    }
+  }
+
+  async function verifyCacheFreshness(manual = false) {
+    if (!navigator.onLine) {
+      if (manual && window.PlannerToast) {
+        window.PlannerToast.info('Нет подключения к сети — проверка недоступна');
+      }
+      return { status: 'offline', currentVersion: window.APP_VERSION };
+    }
+
+    const remote = await fetchVersionInfo();
+    if (registration) {
+      try {
+        await registration.update();
+      } catch (_) { /* ignore */ }
+    }
+
+    if (registration?.waiting && navigator.serviceWorker.controller) {
+      notifyUpdate(registration.waiting, remote?.version, manual);
+      return { status: 'update-waiting', currentVersion: window.APP_VERSION, remote };
+    }
+
+    if (remote && remote.version) {
+      const isNewer = compareVersions(remote.version, window.APP_VERSION) > 0;
+      const cacheMismatch = remote.cache && window.APP_CACHE && remote.cache !== window.APP_CACHE;
+      if (isNewer || cacheMismatch) {
+        if (registration?.waiting) {
+          notifyUpdate(registration.waiting, remote.version, manual);
+        } else if (manual && window.PlannerToast) {
+          window.PlannerToast.update({
+            message: `Доступна версия v${remote.version}`,
+            actionLabel: 'Обновить',
+            dismissible: true,
+            onAction: () => window.location.reload()
+          });
+        }
+        return { status: 'update-available', currentVersion: window.APP_VERSION, remote };
+      }
+    }
+
+    if (manual && window.PlannerToast) {
+      window.PlannerToast.success(`Установлена актуальная версия v${window.APP_VERSION}`);
+    }
+    return { status: 'up-to-date', currentVersion: window.APP_VERSION, remote };
+  }
+
+  function getStatus() {
+    return {
+      status: swStatus,
+      online: navigator.onLine,
+      appVersion: window.APP_VERSION,
+      appCache: window.APP_CACHE,
+      swVersion: activeSwVersion,
+      hasWaiting: Boolean(registration?.waiting),
+      latestVersionInfo
+    };
+  }
+
+  window.PlannerUpdater = {
+    checkForUpdates: verifyCacheFreshness,
+    applyUpdate,
+    getStatus,
+    fetchVersionInfo
+  };
+
+  window.addEventListener('load', () => {
+    registerSW();
+  });
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && navigator.onLine) {
+      verifyCacheFreshness(false);
+    }
+  });
 })();

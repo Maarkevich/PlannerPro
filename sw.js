@@ -1,38 +1,41 @@
 /* ============================================================
-   Planner Pro — Service Worker  (v1.0.1)
-   Precache + runtime caching + update flow
-   ------------------------------------------------------------
-   Стратегии:
-   • Navigation → Network-first, fallback на кэшированный index.html
-   • Images → Cache-first с лимитом записей (LRU-style)
-   • JS/CSS/JSON → Stale-While-Revalidate
+   Planner Pro — Service Worker (v2.0.0)
+   Полная поддержка офлайн-режима, атомарный precache,
+   динамический BASE (работает и на /PlannerPro/, и на localhost).
 ============================================================ */
 
-const APP_VERSION = '1.0.1';
-const BASE = '/PlannerPro/';
+const APP_VERSION = '2.0.0';
+const CACHE_NAME = 'planner-pro-v2.0.0';
+const IMAGES_CACHE = 'planner-pro-images-v2';
+const MAX_IMAGE_ENTRIES = 60;
 
-const STATIC_CACHE = `planner-static-v${APP_VERSION}`;
-const ASSETS_CACHE = `planner-assets-v${APP_VERSION}`;
-const IMAGES_CACHE = 'planner-images-v1';
+const BASE = new URL('./', self.registration.scope).pathname;
 
-const MAX_IMAGE_ENTRIES = 60; // лимит кэша картинок
-
-// ---------- Файлы для precache при установке ----------
-const PRECACHE_URLS = [
+const CRITICAL_SHELL_ASSETS = [
   `${BASE}`,
   `${BASE}index.html`,
   `${BASE}manifest.json`,
-  `${BASE}styles.css?v=${APP_VERSION}`,
-  `${BASE}db.js?v=${APP_VERSION}`,
-  `${BASE}store.js?v=${APP_VERSION}`,
-  `${BASE}utils.js?v=${APP_VERSION}`,
-  `${BASE}icons.js?v=${APP_VERSION}`,
-  `${BASE}components.js?v=${APP_VERSION}`,
-  `${BASE}services.js?v=${APP_VERSION}`,
-  `${BASE}views.js?v=${APP_VERSION}`,
-  `${BASE}router.js?v=${APP_VERSION}`,
-  `${BASE}app.js?v=${APP_VERSION}`,
-  // Иконки (в корне, без подпапок)
+  `${BASE}version.json`,
+  `${BASE}styles.css`,
+  `${BASE}config.js`,
+  `${BASE}db.js`,
+  `${BASE}store.js`,
+  `${BASE}utils.js`,
+  `${BASE}icons.js`,
+  `${BASE}components.js`,
+  `${BASE}services.js`,
+  `${BASE}views.js`,
+  `${BASE}router.js`,
+  `${BASE}app.js`,
+  `${BASE}sw-register.js`,
+  `${BASE}fonts/nunito-cyrillic-ext.woff2`,
+  `${BASE}fonts/nunito-cyrillic.woff2`,
+  `${BASE}fonts/nunito-vietnamese.woff2`,
+  `${BASE}fonts/nunito-latin-ext.woff2`,
+  `${BASE}fonts/nunito-latin.woff2`
+];
+
+const OPTIONAL_SHELL_ASSETS = [
   `${BASE}icon-72.png`,
   `${BASE}icon-96.png`,
   `${BASE}icon-128.png`,
@@ -45,122 +48,166 @@ const PRECACHE_URLS = [
   `${BASE}apple-touch-icon.png`
 ];
 
-// ---------- Install ----------
+async function cacheCriticalAssets(cache) {
+  const results = await Promise.all(
+    CRITICAL_SHELL_ASSETS.map(async (url) => {
+      const req = new Request(url, { cache: 'reload' });
+      const res = await fetch(req);
+      if (!res || !res.ok) {
+        throw new Error(`Failed to precache ${url}: HTTP ${res ? res.status : 'network'}`);
+      }
+      await cache.put(url, res);
+      return url;
+    })
+  );
+  return results;
+}
+
+async function cacheOptionalAssets(cache) {
+  await Promise.allSettled(
+    OPTIONAL_SHELL_ASSETS.map(async (url) => {
+      const req = new Request(url, { cache: 'reload' });
+      const res = await fetch(req);
+      if (res && res.ok) {
+        await cache.put(url, res);
+      }
+    })
+  );
+}
+
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches.open(STATIC_CACHE)
-      .then((cache) => cache.addAll(PRECACHE_URLS))
-      .catch((err) => console.warn('[SW] Precache partial failure:', err))
+    caches.open(CACHE_NAME).then(async (cache) => {
+      await cacheCriticalAssets(cache);
+      await cacheOptionalAssets(cache);
+    })
   );
 });
 
-// ---------- Activate: удаляем старые кэши, захватываем клиентов ----------
 self.addEventListener('activate', (event) => {
-  const validCaches = [STATIC_CACHE, ASSETS_CACHE, IMAGES_CACHE];
+  const validCaches = new Set([CACHE_NAME, IMAGES_CACHE]);
   event.waitUntil(
     caches.keys()
       .then((keys) =>
         Promise.all(
-          keys.map((key) =>
-            !validCaches.includes(key) ? caches.delete(key) : Promise.resolve()
-          )
+          keys.map((key) => (!validCaches.has(key) ? caches.delete(key) : Promise.resolve()))
         )
       )
       .then(() => self.clients.claim())
   );
 });
 
-// ---------- Fetch strategies ----------
 self.addEventListener('fetch', (event) => {
   const { request } = event;
   if (request.method !== 'GET') return;
 
   const url = new URL(request.url);
-  if (url.origin !== self.location.origin) return; // пропускаем внешние запросы
+  if (url.origin !== self.location.origin) return;
 
-  // --- Navigation: network-first, fallback на кэш ---
-  if (request.mode === 'navigate') {
+  // version.json: always network-first (no-store) for accurate update checks
+  if (url.pathname.endsWith('/version.json') || url.pathname === `${BASE}version.json`) {
     event.respondWith(
-      fetch(request)
-        .then((response) => {
-          const copy = response.clone();
-          caches.open(STATIC_CACHE).then((c) => c.put(`${BASE}index.html`, copy));
+      fetch(request, { cache: 'no-store' })
+        .then(async (response) => {
+          if (response && response.ok) {
+            const cache = await caches.open(CACHE_NAME);
+            await cache.put(`${BASE}version.json`, response.clone());
+          }
           return response;
         })
-        .catch(() =>
-          caches.match(`${BASE}index.html`).then((r) => r || caches.match(BASE))
-        )
+        .catch(() => caches.match(`${BASE}version.json`, { ignoreSearch: true }))
     );
     return;
   }
 
-  // --- Images: cache-first с экспирацией ---
-  if (request.destination === 'image') {
+  // Navigation: network-first, fallback to cached index.html
+  if (request.mode === 'navigate') {
     event.respondWith(
-      caches.open(IMAGES_CACHE).then(async (cache) => {
-        const cached = await cache.match(request);
+      fetch(request)
+        .then(async (response) => {
+          if (response && response.ok) {
+            const cache = await caches.open(CACHE_NAME);
+            await cache.put(`${BASE}index.html`, response.clone());
+          }
+          return response;
+        })
+        .catch(async () => {
+          const cache = await caches.open(CACHE_NAME);
+          return (
+            (await cache.match(`${BASE}index.html`, { ignoreSearch: true })) ||
+            (await cache.match(BASE, { ignoreSearch: true }))
+          );
+        })
+    );
+    return;
+  }
+
+  // Images: cache-first across CACHE_NAME and IMAGES_CACHE
+  if (
+    request.destination === 'image' ||
+    /\.(png|jpg|jpeg|webp|svg|ico)$/i.test(url.pathname)
+  ) {
+    event.respondWith(
+      (async () => {
+        const shellCache = await caches.open(CACHE_NAME);
+        const precached = await shellCache.match(request, { ignoreSearch: true });
+        if (precached) return precached;
+
+        const imgCache = await caches.open(IMAGES_CACHE);
+        const cached = await imgCache.match(request, { ignoreSearch: true });
         if (cached) return cached;
 
         try {
           const response = await fetch(request);
-          if (response.ok) {
-            await cache.put(request, response.clone());
-            await trimCache(cache, MAX_IMAGE_ENTRIES);
+          if (response && response.ok) {
+            await imgCache.put(url.pathname, response.clone());
+            await trimCache(imgCache, MAX_IMAGE_ENTRIES);
           }
           return response;
-        } catch {
-          return new Response('', { status: 504 });
+        } catch (_) {
+          return new Response('', { status: 504, statusText: 'Offline' });
         }
-      })
+      })()
     );
     return;
   }
 
-  // --- JS / CSS / fonts / manifest: stale-while-revalidate ---
+  // App shell assets (.js, .css, .woff2, .json): cache-first ignoring ?v=
   if (
     request.destination === 'script' ||
     request.destination === 'style' ||
     request.destination === 'font' ||
-    url.pathname.endsWith('.json')
+    /\.(js|css|woff2|json)$/i.test(url.pathname)
   ) {
     event.respondWith(
-      caches.open(ASSETS_CACHE).then(async (cache) => {
-        const cached = await cache.match(request);
+      caches.open(CACHE_NAME).then(async (cache) => {
+        const cached = await cache.match(request, { ignoreSearch: true });
+        if (cached) return cached;
 
-        const networkFetch = fetch(request)
-          .then((response) => {
-            if (response.ok) cache.put(request, response.clone());
-            return response;
-          })
-          .catch(() => cached);
-
-        return cached || networkFetch;
+        const response = await fetch(request);
+        if (response && response.ok) {
+          await cache.put(url.pathname, response.clone());
+        }
+        return response;
       })
     );
     return;
   }
 
-  // --- Всё остальное: кэш → сеть ---
+  // Default: cache -> network
   event.respondWith(
-    caches.match(request).then(
-      (cached) =>
-        cached ||
-        fetch(request).then((response) => {
-          if (response.ok && url.origin === self.location.origin) {
-            const copy = response.clone();
-            caches.open(ASSETS_CACHE).then((c) => c.put(request, copy));
-          }
-          return response;
-        })
-    )
+    caches.match(request, { ignoreSearch: true }).then(async (cached) => {
+      if (cached) return cached;
+      const response = await fetch(request);
+      if (response && response.ok) {
+        const cache = await caches.open(CACHE_NAME);
+        await cache.put(request, response.clone());
+      }
+      return response;
+    })
   );
 });
 
-// ---------- Утилиты ----------
-
-/**
- * Обрезает кэш до лимита записей (удаляет самые старые).
- */
 async function trimCache(cache, maxEntries) {
   const keys = await cache.keys();
   if (keys.length <= maxEntries) return;
@@ -170,19 +217,21 @@ async function trimCache(cache, maxEntries) {
   }
 }
 
-// ---------- Update flow: сообщение со страницы ----------
 self.addEventListener('message', (event) => {
-  if (event.data && event.data.type === 'SKIP_WAITING') {
-    self.skipWaiting();
-  }
-  if (event.data && event.data.type === 'GET_VERSION') {
-    event.source.postMessage({ type: 'SW_VERSION', version: APP_VERSION });
-  }
-});
+  const data = event.data;
+  if (!data) return;
 
-// ---------- Background sync (зарезервировано для будущего API) ----------
-self.addEventListener('sync', (event) => {
-  if (event.tag === 'planner-sync') {
-    event.waitUntil(Promise.resolve()); // API нет — данные локальные
+  if (data.type === 'SKIP_WAITING') {
+    self.skipWaiting();
+    return;
+  }
+
+  if (data.type === 'GET_VERSION') {
+    const payload = { type: 'SW_VERSION', version: APP_VERSION, cache: CACHE_NAME };
+    if (event.ports && event.ports[0]) {
+      event.ports[0].postMessage(payload);
+    } else if (event.source) {
+      event.source.postMessage(payload);
+    }
   }
 });

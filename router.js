@@ -1,13 +1,7 @@
 /* ============================================================
-   Planner Pro — Hash-роутер  (v1.0.1)
-   #/dashboard, #/tasks, #/calendar, #/notes, #/projects,
-   #/stats, #/settings, #/trash
-   ------------------------------------------------------------
-   Поддерживает параметры:
-   • ?new=1 — открыть модалку создания (задача/заметка)
-   • Любые другие параметры передаются вьюхе как params
-   Каждая вьюха может вернуть cleanup-функцию для снятия
-   слушателей (например, для pull-to-refresh).
+   Planner Pro — Hash-роутер (v2.0.0)
+   Без inline onclick (строгий CSP), с обновлением заголовка
+   и автоматическим закрытием drawer / FAB-меню при переходе.
 ============================================================ */
 (function () {
   'use strict';
@@ -16,8 +10,8 @@
   const Views = window.PlannerViews.Views;
 
   const ROUTES = {
-    dashboard: { view: Views.dashboard, title: 'Planner Pro' },
-    tasks:     { view: Views.tasks,     title: 'Задачи' },
+    dashboard: { view: Views.dashboard, title: 'Сегодня' },
+    tasks:     { view: Views.tasks,     title: 'Дела' },
     calendar:  { view: Views.calendar,  title: 'Календарь' },
     notes:     { view: Views.notes,     title: 'Заметки' },
     projects:  { view: Views.projects,  title: 'Проекты' },
@@ -30,82 +24,91 @@
 
   function parseHash() {
     const raw = location.hash.replace(/^#\/?/, '');
-    if (!raw) return { view: 'dashboard', params: {} };
+    if (!raw) {
+      const startView = Store.state.settings.startView || 'dashboard';
+      return { view: ROUTES[startView] ? startView : 'dashboard', params: {} };
+    }
     const [pathPart, queryPart] = raw.split('?');
     const params = {};
     if (queryPart) {
       new URLSearchParams(queryPart).forEach((v, k) => { params[k] = v; });
     }
-    return { view: pathPart || 'dashboard', params };
+    return { view: ROUTES[pathPart] ? pathPart : 'dashboard', params };
   }
 
   function render() {
     const { view, params } = parseHash();
     const route = ROUTES[view] || ROUTES.dashboard;
 
-    // Вызываем очистку предыдущего экрана
     if (typeof currentCleanup === 'function') {
       try { currentCleanup(); } catch (_) { /* ignore */ }
     }
     currentCleanup = null;
 
-    // Обновляем store
     Store.state.route = { view, params };
 
-    // Рендер
     const container = document.getElementById('view-container');
+    if (!container) return;
     container.innerHTML = '';
     container.dataset.view = view;
 
     try {
-      // Вьюха может вернуть функцию очистки — сохраняем её
       const result = route.view(container, params);
       if (typeof result === 'function') currentCleanup = result;
     } catch (err) {
       console.error('[router]', err);
       container.innerHTML = `
         <div class="empty-state">
-          <p>Что-то пошло не так</p>
-          <button class="btn btn-primary" onclick="location.hash='#/dashboard'">На главную</button>
+          <p>Не удалось отобразить раздел</p>
+          <button type="button" class="btn btn-primary" data-error-home>На главную</button>
         </div>`;
+      container.querySelector('[data-error-home]')?.addEventListener('click', () => {
+        Store.navigate('dashboard');
+      });
     }
 
     document.title = `${route.title} · Planner Pro`;
 
-    // Подсветка активного пункта навигации
+    const topbarTitle = document.querySelector('.topbar-title');
+    if (topbarTitle) topbarTitle.textContent = route.title;
+
     document.querySelectorAll('.nav-item').forEach((item) => {
-      item.classList.toggle('active', item.dataset.route === view);
-      item.setAttribute('aria-current', item.dataset.route === view ? 'page' : 'false');
+      const active = item.dataset.route === view;
+      item.classList.toggle('active', active);
+      item.setAttribute('aria-current', active ? 'page' : 'false');
     });
 
-    // Скролл вверх при смене экрана
-    window.scrollTo({ top: 0 });
-
-    // Обработка ярлыков из манифеста: ?new=1
     handleDeepLink(view, params);
   }
 
-  /**
-   * Обработка deep-links из shortcuts манифеста.
-   * #/tasks?new=1 → открыть модалку новой задачи
-   * #/notes?new=1 → открыть редактор новой заметки
-   */
+  function onHashChange() {
+    window.PlannerApp?.closeOverlays?.();
+    render();
+    window.scrollTo({ top: 0 });
+  }
+
   function handleDeepLink(view, params) {
     if (params.new !== '1') return;
-    // Небольшая задержка, чтобы вьюха успела отрендериться
+    // Strip ?new=1 so subsequent re-renders don't reopen the modal
+    const cleanParams = { ...params };
+    delete cleanParams.new;
+    history.replaceState(null, '', Store.buildHash(view, cleanParams));
     setTimeout(() => {
       if (view === 'tasks' && window.PlannerViews.openTaskModal) {
         window.PlannerViews.openTaskModal();
       } else if (view === 'notes' && window.PlannerViews.openNoteEditor) {
         window.PlannerViews.openNoteEditor();
       }
-    }, 80);
+    }, 60);
   }
 
-  window.addEventListener('hashchange', render);
+  window.addEventListener('hashchange', onHashChange);
 
   function start() {
-    if (!location.hash) location.replace('#/dashboard');
+    if (!location.hash) {
+      const startView = Store.state.settings.startView || 'dashboard';
+      history.replaceState(null, '', `#/${ROUTES[startView] ? startView : 'dashboard'}`);
+    }
     render();
   }
 

@@ -1,8 +1,6 @@
 /* ============================================================
-   Planner Pro — IndexedDB слой  (v1.0.1)
-   Чистый IndexedDB без зависимостей
-   БД: planner_db v1 — tasks, notes, projects, tags,
-       settings, sync_meta
+   Planner Pro — IndexedDB слой (v2.0.0)
+   Полная совместимость с существующей БД planner_db v1.
 ============================================================ */
 (function () {
   'use strict';
@@ -29,7 +27,6 @@
       request.onupgradeneeded = (event) => {
         const db = event.target.result;
 
-        // ---- tasks ----
         if (!db.objectStoreNames.contains(STORES.TASKS)) {
           const tasks = db.createObjectStore(STORES.TASKS, { keyPath: 'id' });
           tasks.createIndex('by_project', 'projectId');
@@ -39,7 +36,6 @@
           tasks.createIndex('by_createdAt', 'createdAt');
         }
 
-        // ---- notes ----
         if (!db.objectStoreNames.contains(STORES.NOTES)) {
           const notes = db.createObjectStore(STORES.NOTES, { keyPath: 'id' });
           notes.createIndex('by_project', 'projectId');
@@ -47,23 +43,19 @@
           notes.createIndex('by_createdAt', 'createdAt');
         }
 
-        // ---- projects ----
         if (!db.objectStoreNames.contains(STORES.PROJECTS)) {
           const projects = db.createObjectStore(STORES.PROJECTS, { keyPath: 'id' });
           projects.createIndex('by_isArchived', 'isArchived');
         }
 
-        // ---- tags ----
         if (!db.objectStoreNames.contains(STORES.TAGS)) {
           db.createObjectStore(STORES.TAGS, { keyPath: 'id' });
         }
 
-        // ---- settings ----
         if (!db.objectStoreNames.contains(STORES.SETTINGS)) {
           db.createObjectStore(STORES.SETTINGS, { keyPath: 'key' });
         }
 
-        // ---- sync_meta ----
         if (!db.objectStoreNames.contains(STORES.SYNC_META)) {
           db.createObjectStore(STORES.SYNC_META, { keyPath: 'key' });
         }
@@ -77,9 +69,7 @@
   }
 
   function tx(storeName, mode) {
-    return openDB().then((db) =>
-      db.transaction(storeName, mode).objectStore(storeName)
-    );
+    return openDB().then((db) => db.transaction(storeName, mode).objectStore(storeName));
   }
 
   function promisify(request) {
@@ -88,8 +78,6 @@
       request.onerror = () => reject(request.error);
     });
   }
-
-  /* ---------- Generic CRUD ---------- */
 
   async function put(storeName, value) {
     const store = await tx(storeName, 'readwrite');
@@ -116,11 +104,8 @@
     return promisify(store.clear());
   }
 
-  /**
-   * Надёжный bulkPut — явный Promise через oncomplete,
-   * работает во всех браузерах включая старый Safari.
-   */
   async function bulkPut(storeName, values) {
+    if (!values || !values.length) return;
     const db = await openDB();
     return new Promise((resolve, reject) => {
       const t = db.transaction(storeName, 'readwrite');
@@ -132,20 +117,16 @@
     });
   }
 
-  /* ---------- Index queries ---------- */
-
   async function getByIndex(storeName, indexName, value) {
     const store = await tx(storeName, 'readonly');
     return promisify(store.index(indexName).getAll(value));
   }
 
-  /* ---------- Settings helpers ---------- */
-
   async function getSetting(key, defaultValue) {
     try {
       const row = await get(STORES.SETTINGS, key);
       return row ? row.value : defaultValue;
-    } catch {
+    } catch (_) {
       return defaultValue;
     }
   }
@@ -154,27 +135,27 @@
     return put(STORES.SETTINGS, { key, value });
   }
 
-  /* ---------- Sync meta ---------- */
-
   async function getMeta(key) {
-    const row = await get(STORES.SYNC_META, key);
-    return row ? row.value : null;
+    try {
+      const row = await get(STORES.SYNC_META, key);
+      return row ? row.value : null;
+    } catch (_) {
+      return null;
+    }
   }
 
   async function setMeta(key, value) {
     return put(STORES.SYNC_META, { key, value });
   }
 
-  /* ---------- Export / Import / Wipe ---------- */
-
   async function exportAll() {
-    const [tasks, notes, projects, tags] = await Promise.all([
+    const [tasks, notes, projects, tags, settingsRows] = await Promise.all([
       getAll(STORES.TASKS),
       getAll(STORES.NOTES),
       getAll(STORES.PROJECTS),
-      getAll(STORES.TAGS)
+      getAll(STORES.TAGS),
+      getAll(STORES.SETTINGS)
     ]);
-    const settingsRows = await getAll(STORES.SETTINGS);
     const settings = {};
     settingsRows.forEach((r) => { settings[r.key] = r.value; });
     return { tasks, notes, projects, tags, settings };
@@ -201,7 +182,6 @@
     ]);
   }
 
-  // Auto-backup: keep last 5 exports in sync_meta
   async function createBackup() {
     const snapshot = await exportAll();
     const backups = (await getMeta('backups')) || [];
@@ -211,7 +191,18 @@
     return snapshot;
   }
 
-  /* ---------- Public API ---------- */
+  async function getBackups() {
+    return (await getMeta('backups')) || [];
+  }
+
+  async function restoreBackup(at) {
+    const backups = await getBackups();
+    const found = backups.find((b) => b.at === at);
+    if (!found || !found.data) throw new Error('Резервная копия не найдена');
+    await wipeAll();
+    await importAll(found.data);
+    return found;
+  }
 
   window.PlannerDB = {
     STORES,
@@ -220,6 +211,7 @@
     getByIndex,
     getSetting, setSetting,
     getMeta, setMeta,
-    exportAll, importAll, wipeAll, createBackup
+    exportAll, importAll, wipeAll,
+    createBackup, getBackups, restoreBackup
   };
 })();
