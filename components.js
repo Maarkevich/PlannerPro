@@ -716,7 +716,10 @@
 
   /* ==================== NoteCard ==================== */
 
-  function noteCard(note, { projects = [], onOpen, onTogglePin, onToggleFavorite, onDelete } = {}) {
+  const expandedNoteCards = new Set();
+
+  function noteCard(note, { projects = [], onOpen, onTogglePin, onToggleFavorite, onDelete, onToggleCheck } = {}) {
+    const callbacks = { projects, onOpen, onTogglePin, onToggleFavorite, onDelete, onToggleCheck };
     const colorKey = note.color && note.color !== 'default' ? note.color : 'default';
     const el = document.createElement('article');
     el.className = `card note-card pressable note-color-${esc(colorKey)}`;
@@ -728,15 +731,28 @@
     const project = projects.find((p) => p.id === note.projectId);
     const checklist = Array.isArray(note.checklist) ? note.checklist : [];
     const doneCount = checklist.filter((i) => i.done).length;
+    const isExpanded = expandedNoteCards.has(note.id);
+
+    // Show unchecked items first, crossed-off items below (preserving relative order)
+    const orderedChecklist = [
+      ...checklist.filter((i) => !i.done),
+      ...checklist.filter((i) => i.done)
+    ];
+    const visibleItems = isExpanded ? orderedChecklist : orderedChecklist.slice(0, 3);
+    const hiddenCount = checklist.length - 3;
 
     const checklistHTML = checklist.length ? `
       <div class="note-card-checklist">
-        ${checklist.slice(0, 3).map((item) => `
-          <div class="note-card-check-row ${item.done ? 'done' : ''}">
-            <span class="mini-box">${item.done ? I.get('check', 10) : ''}</span>
-            <span>${esc(item.text)}</span>
-          </div>`).join('')}
-        ${checklist.length > 3 ? `<span class="note-card-more">Ещё ${checklist.length - 3}</span>` : ''}
+        ${visibleItems.map((item) => `
+          <button type="button" class="note-card-check-row ${item.done ? 'done' : ''}" data-check-id="${esc(item.id)}" aria-pressed="${item.done ? 'true' : 'false'}">
+            <span class="mini-box">${item.done ? I.get('check', 11) : ''}</span>
+            <span class="note-card-check-text">${esc(item.text)}</span>
+          </button>`).join('')}
+        ${hiddenCount > 0 ? `
+          <button type="button" class="note-card-more" data-toggle-expand aria-expanded="${isExpanded ? 'true' : 'false'}">
+            ${I.get(isExpanded ? 'chevronUp' : 'chevronDown', 14)}
+            <span>${isExpanded ? 'Свернуть' : `Ещё ${hiddenCount}`}</span>
+          </button>` : ''}
       </div>` : '';
 
     el.innerHTML = `
@@ -756,11 +772,33 @@
 
     el.addEventListener('click', () => onOpen?.(note));
     el.addEventListener('keydown', (e) => {
+      if (e.target.closest('button')) return;
       if (e.key === 'Enter' || e.key === ' ') {
         e.preventDefault();
         onOpen?.(note);
       }
     });
+
+    el.querySelectorAll('.note-card-check-row').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const item = checklist.find((i) => i.id === btn.dataset.checkId);
+        if (!item) return;
+        U.haptic(6);
+        onToggleCheck?.(note, item);
+      });
+    });
+
+    const expandBtn = el.querySelector('[data-toggle-expand]');
+    if (expandBtn) {
+      expandBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        U.haptic(5);
+        if (expandedNoteCards.has(note.id)) expandedNoteCards.delete(note.id);
+        else expandedNoteCards.add(note.id);
+        el.replaceWith(noteCard(note, callbacks));
+      });
+    }
 
     el.querySelector('.note-pin-btn').addEventListener('click', (e) => {
       e.stopPropagation();

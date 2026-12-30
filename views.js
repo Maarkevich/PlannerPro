@@ -126,6 +126,7 @@
       title: task ? 'Редактировать задачу' : 'Новая задача',
       content,
       footer,
+      autoFocus: !task,
       onMount(sheet, close) {
         const $ = (sel) => sheet.querySelector(sel);
 
@@ -380,28 +381,75 @@
         <button type="button" class="btn btn-primary btn-block" id="ne-save">${I.get('check', 18)}<span>Сохранить</span></button>
       </div>`;
 
-    let persisted = false;
+    let currentNoteId = note?.id || null;
+    let deleted = false;
+    let explicitlySaved = false;
+    let persistQueue = Promise.resolve();
+    let getLatestRefs = () => null;
+
+    function buildPayload() {
+      const refs = getLatestRefs();
+      const title = refs ? refs.titleInput.value.trim() : (note?.title || defaults.title || '');
+      const body = refs ? U.sanitizeHTML(refs.editor.innerHTML.trim()) : (note?.content || '');
+      return {
+        title: title || (checklist.length ? 'Список' : 'Без названия'),
+        content: body,
+        checklist: checklist.map((i) => ({ ...i })),
+        color,
+        projectId: projectId || null,
+        tags: [...currentTags],
+        isPinned,
+        isFavorite: isFav
+      };
+    }
+
+    function hasContent() {
+      const refs = getLatestRefs();
+      const title = refs ? refs.titleInput.value.trim() : '';
+      const plainBody = refs ? U.stripHTML(U.sanitizeHTML(refs.editor.innerHTML.trim())) : '';
+      return Boolean(title || plainBody || checklist.length > 0);
+    }
+
+    function persistNow() {
+      if (deleted) return persistQueue;
+      persistQueue = persistQueue.then(async () => {
+        if (deleted) return;
+        if (!currentNoteId && !hasContent()) return;
+        const payload = buildPayload();
+        if (currentNoteId) {
+          await S.NoteService.update(currentNoteId, payload);
+        } else {
+          const created = await S.NoteService.create(payload);
+          currentNoteId = created.id;
+        }
+      }).catch((err) => console.error('[NoteEditor] persist failed:', err));
+      return persistQueue;
+    }
 
     C.Modal.open({
       title: note ? 'Заметка' : (checklistFirst ? 'Новый чек-лист' : 'Новая заметка'),
       content,
       footer,
       size: 'wide',
-      autoFocus: !checklistFirst,
+      autoFocus: !note && !checklistFirst,
       onClose() {
-        // Auto-save quietly only if user didn't click delete or save already
+        if (!deleted && !explicitlySaved) {
+          persistNow();
+        }
       },
       onMount(sheet, close) {
         const $ = (sel) => sheet.querySelector(sel);
+        const modalBody = sheet.querySelector('.modal-body');
         const titleInput = $('#ne-title');
         const editor = $('#ne-content');
         const pinBtn = $('#ne-pin');
         const favBtn = $('#ne-fav');
+        getLatestRefs = () => ({ titleInput, editor });
 
         titleInput.value = note?.title || defaults.title || '';
         editor.innerHTML = U.sanitizeHTML(note?.content || '');
 
-        if (checklistFirst) {
+        if (!note && checklistFirst) {
           requestAnimationFrame(() => $('#ne-check-input')?.focus());
         }
 
@@ -425,6 +473,7 @@
             onSelect: (val) => {
               projectId = val;
               syncProject();
+              if (currentNoteId) persistNow();
             }
           });
         });
@@ -434,6 +483,7 @@
           isPinned = !isPinned;
           pinBtn.classList.toggle('is-accent', isPinned);
           U.haptic(6);
+          if (currentNoteId) persistNow();
         });
 
         favBtn.addEventListener('click', () => {
@@ -441,6 +491,7 @@
           favBtn.classList.toggle('is-accent', isFav);
           favBtn.innerHTML = I.get(isFav ? 'starFilled' : 'star', 18);
           U.haptic(6);
+          if (currentNoteId) persistNow();
         });
 
         sheet.querySelectorAll('.note-color-dot').forEach((btn) => {
@@ -448,35 +499,78 @@
             color = btn.dataset.color;
             sheet.querySelectorAll('.note-color-dot').forEach((b) => b.classList.toggle('active', b === btn));
             U.haptic(5);
+            if (currentNoteId) persistNow();
           });
         });
 
-        // Checklist rendering
+        // Checklist rendering (remaining first, checked below, scroll preserved)
         const checklistWrap = $('#ne-checklist');
         const progressEl = $('#ne-check-progress');
 
-        function renderChecklist() {
-          checklistWrap.innerHTML = '';
-          const done = checklist.filter((i) => i.done).length;
-          progressEl.textContent = checklist.length ? `${done} из ${checklist.length}` : '';
-          checklist.forEach((item) => {
-            const row = el(`
-              <div class="ne-check-row ${item.done ? 'done' : ''}">
-                <button type="button" class="task-check${item.done ? ' checked' : ''}" aria-label="${item.done ? 'Снять отметку' : 'Отметить'}">${I.get('check', 12)}</button>
-                <span class="ne-check-text">${esc(item.text)}</span>
-                <button type="button" class="subtask-remove" aria-label="Удалить пункт">${I.get('x', 14)}</button>
-              </div>`);
-            row.querySelector('.task-check').addEventListener('click', () => {
-              item.done = !item.done;
-              U.haptic(5);
-              renderChecklist();
-            });
-            row.querySelector('.subtask-remove').addEventListener('click', () => {
-              checklist = checklist.filter((x) => x.id !== item.id);
-              renderChecklist();
-            });
-            checklistWrap.appendChild(row);
+        function createCheckRow(item) {
+          const row = el(`
+            <div class="ne-check-row ${item.done ? 'done' : ''}" role="checkbox" aria-checked="${item.done ? 'true' : 'false'}" tabindex="0">
+              <button type="button" class="task-check${item.done ? ' checked' : ''}" aria-label="${item.done ? 'Снять отметку' : 'Отметить'}">${I.get('check', 12)}</button>
+              <span class="ne-check-text">${esc(item.text)}</span>
+              <button type="button" class="subtask-remove" aria-label="Удалить пункт">${I.get('x', 14)}</button>
+            </div>`);
+
+          const toggle = () => {
+            item.done = !item.done;
+            U.haptic(5);
+            renderChecklist();
+            if (currentNoteId) persistNow();
+          };
+
+          row.addEventListener('click', toggle);
+          row.addEventListener('keydown', (e) => {
+            if (e.target.closest('.subtask-remove')) return;
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              toggle();
+            }
           });
+          row.querySelector('.task-check').addEventListener('click', (e) => {
+            e.stopPropagation();
+            toggle();
+          });
+          row.querySelector('.subtask-remove').addEventListener('click', (e) => {
+            e.stopPropagation();
+            checklist = checklist.filter((x) => x.id !== item.id);
+            renderChecklist();
+            if (currentNoteId) persistNow();
+          });
+          return row;
+        }
+
+        function renderChecklist() {
+          const prevScroll = modalBody ? modalBody.scrollTop : 0;
+          checklistWrap.innerHTML = '';
+
+          const pendingItems = checklist.filter((i) => !i.done);
+          const doneItems = checklist.filter((i) => i.done);
+
+          progressEl.textContent = checklist.length ? `${doneItems.length} из ${checklist.length}` : '';
+
+          pendingItems.forEach((item) => checklistWrap.appendChild(createCheckRow(item)));
+
+          if (doneItems.length > 0) {
+            const divider = el(`
+              <div class="ne-done-divider">
+                <span>Отмечено · ${doneItems.length}</span>
+                <button type="button" class="ne-uncheck-all">Снять все</button>
+              </div>`);
+            divider.querySelector('.ne-uncheck-all').addEventListener('click', () => {
+              checklist.forEach((i) => { i.done = false; });
+              U.haptic(6);
+              renderChecklist();
+              if (currentNoteId) persistNow();
+            });
+            checklistWrap.appendChild(divider);
+            doneItems.forEach((item) => checklistWrap.appendChild(createCheckRow(item)));
+          }
+
+          if (modalBody) modalBody.scrollTop = prevScroll;
         }
 
         function addCheckItem() {
@@ -486,6 +580,7 @@
           checklist.push({ id: U.uuid(), text, done: false });
           inp.value = '';
           renderChecklist();
+          if (currentNoteId) persistNow();
           inp.focus();
         }
 
@@ -531,40 +626,23 @@
         }));
 
         async function saveNote() {
-          if (persisted) return;
-          const title = titleInput.value.trim();
-          const body = U.sanitizeHTML(editor.innerHTML.trim());
-          const plainBody = U.stripHTML(body);
-          if (!title && !plainBody && checklist.length === 0) {
+          if (deleted) return;
+          if (!hasContent()) {
             Toast.info('Добавьте заголовок, текст или пункт списка');
             return;
           }
-          persisted = true;
-          const payload = {
-            title: title || (checklist.length ? 'Список' : 'Без названия'),
-            content: body,
-            checklist,
-            color,
-            projectId: projectId || null,
-            tags: currentTags,
-            isPinned,
-            isFavorite: isFav
-          };
-          if (note) {
-            await S.NoteService.update(note.id, payload);
-            Toast.success('Заметка сохранена');
-          } else {
-            await S.NoteService.create(payload);
-            Toast.success('Заметка создана');
-          }
+          const wasExisting = Boolean(currentNoteId);
+          explicitlySaved = true;
+          await persistNow();
+          Toast.success(wasExisting ? 'Заметка сохранена' : 'Заметка создана');
           U.haptic(10);
           close();
         }
 
         $('#ne-save').addEventListener('click', saveNote);
         $('#ne-delete')?.addEventListener('click', async () => {
-          persisted = true;
-          await S.NoteService.softDelete(note.id);
+          deleted = true;
+          await S.NoteService.softDelete(currentNoteId || note.id);
           close();
         });
       }
@@ -829,7 +907,8 @@
         projects: Store.state.projects,
         onOpen: (note) => openNoteEditor(note.id),
         onTogglePin: (note) => S.NoteService.togglePin(note.id),
-        onToggleFavorite: (note) => S.NoteService.toggleFavorite(note.id)
+        onToggleFavorite: (note) => S.NoteService.toggleFavorite(note.id),
+        onToggleCheck: (note, item) => S.NoteService.toggleChecklistItem(note.id, item.id)
       })));
     }
 
@@ -1286,7 +1365,8 @@
         onOpen: (note) => openNoteEditor(note.id),
         onTogglePin: (note) => S.NoteService.togglePin(note.id),
         onToggleFavorite: (note) => S.NoteService.toggleFavorite(note.id),
-        onDelete: (note) => S.NoteService.softDelete(note.id)
+        onDelete: (note) => S.NoteService.softDelete(note.id),
+        onToggleCheck: (note, item) => S.NoteService.toggleChecklistItem(note.id, item.id)
       })));
     }
 

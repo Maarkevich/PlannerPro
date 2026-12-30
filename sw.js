@@ -1,11 +1,11 @@
 /* ============================================================
-   Planner Pro — Service Worker (v2.0.0)
+   Planner Pro — Service Worker (v2.0.1)
    Полная поддержка офлайн-режима, атомарный precache,
    динамический BASE (работает и на /PlannerPro/, и на localhost).
 ============================================================ */
 
-const APP_VERSION = '2.0.0';
-const CACHE_NAME = 'planner-pro-v2.0.0';
+const APP_VERSION = '2.0.1';
+const CACHE_NAME = 'planner-pro-v2.0.1';
 const IMAGES_CACHE = 'planner-pro-images-v2';
 const MAX_IMAGE_ENTRIES = 60;
 
@@ -120,24 +120,28 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Navigation: network-first, fallback to cached index.html
+  // Navigation: network-first with 2.5s timeout, fallback to cached index.html
   if (request.mode === 'navigate') {
     event.respondWith(
-      fetch(request)
-        .then(async (response) => {
+      (async () => {
+        const cache = await caches.open(CACHE_NAME);
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 2500);
+        try {
+          const response = await fetch(request, { signal: controller.signal });
+          clearTimeout(timer);
           if (response && response.ok) {
-            const cache = await caches.open(CACHE_NAME);
             await cache.put(`${BASE}index.html`, response.clone());
           }
           return response;
-        })
-        .catch(async () => {
-          const cache = await caches.open(CACHE_NAME);
+        } catch (_) {
+          clearTimeout(timer);
           return (
             (await cache.match(`${BASE}index.html`, { ignoreSearch: true })) ||
             (await cache.match(BASE, { ignoreSearch: true }))
           );
-        })
+        }
+      })()
     );
     return;
   }

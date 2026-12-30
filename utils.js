@@ -228,8 +228,9 @@
   }
 
   function stripHTML(html) {
+    const raw = sanitizeHTML(html || '').replace(/<(br\s*\/?|\/(p|div|li|h[1-6]|blockquote|pre))>/gi, ' ');
     const div = document.createElement('div');
-    div.innerHTML = sanitizeHTML(html || '');
+    div.innerHTML = raw;
     return (div.textContent || div.innerText || '').replace(/\s+/g, ' ').trim();
   }
 
